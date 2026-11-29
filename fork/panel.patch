@@ -11324,10 +11324,14 @@ index 053737d1..134db6ab 100644
  
  /* ---------- 工作区（tabs + 网格 + 分页） ---------- */
 diff --git a/src/features/quota/QuotaPage.tsx b/src/features/quota/QuotaPage.tsx
-index d7168ac1..80078631 100644
+index d7168ac1..6e69c616 100644
 --- a/src/features/quota/QuotaPage.tsx
 +++ b/src/features/quota/QuotaPage.tsx
-@@ -19,13 +19,14 @@ import { Skeleton } from '@/components/ui/Skeleton';
+@@ -15,17 +15,18 @@ import { Button } from '@/components/ui/Button';
+ import { EmptyState } from '@/components/ui/EmptyState';
+ import { IconSearch, IconX } from '@/components/ui/icons';
+ import { Select } from '@/components/ui/Select';
+-import { Skeleton } from '@/components/ui/Skeleton';
  import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
  import { useNow } from '@/hooks/useNow';
  import { useRevealGroup } from '@/hooks/motion';
@@ -11337,14 +11341,16 @@ index d7168ac1..80078631 100644
  import { getQuotaCacheKey } from '@/utils/quota/identity';
  import { ProviderTabs } from '@/features/authFiles/components/ProviderTabs';
  import { QuotaHeader } from './components/QuotaHeader';
- import { QuotaCard } from './components/QuotaCard';
+-import { QuotaCard } from './components/QuotaCard';
 -import { QuotaTimeline } from './components/QuotaTimeline';
++import { QuotaCard, QuotaCardSkeleton } from './components/QuotaCard';
++import { readLayoutHint, skeletonLayout, writeLayoutHint } from './layoutHint';
 +import { QuotaLedger } from './ledger/QuotaLedger';
 +import { isLedgerEntry, showsEmail } from './ledger/ledgerModel';
  import {
    CARD_ENTRANCE_BUDGET_MS,
    QUOTA_PAGE_SIZE,
-@@ -51,21 +52,18 @@ import { useDevinQuotaAutoLoad } from './providers/devin/useDevinQuotaAutoLoad';
+@@ -51,21 +52,17 @@ import { useDevinQuotaAutoLoad } from './providers/devin/useDevinQuotaAutoLoad';
  import { useQuotaActions } from './hooks/useQuotaActions';
  import { useQuotaBatchLoader } from './hooks/useQuotaBatchLoader';
  import { readQuotaUiState, writeQuotaUiState } from './uiState';
@@ -11354,14 +11360,14 @@ index d7168ac1..80078631 100644
  import styles from './QuotaPage.module.scss';
  
  const TAB_IDS: string[] = ['all', ...QUOTA_TAB_ORDER];
- const SKELETON_CARD_COUNT = 6;
- 
+-const SKELETON_CARD_COUNT = 6;
+-
 -/**
 - * Existing providers display filenames; Devin's card and timeline share an
 - * identity-aware display label. Keep the filename fallback stable for memoization.
 - */
 -const displayNameFor = (name: string) => name;
--
+ 
  export function QuotaPage() {
    const { t } = useTranslation();
    const connectionStatus = useAuthStore((state) => state.connectionStatus);
@@ -11370,15 +11376,17 @@ index d7168ac1..80078631 100644
  
    const [files, setFiles] = useState<AuthFileItem[]>([]);
    const [loading, setLoading] = useState(true);
-@@ -76,6 +74,7 @@ export function QuotaPage() {
+@@ -76,6 +73,9 @@ export function QuotaPage() {
    );
    const [page, setPage] = useState(1);
    const [search, setSearch] = useState('');
 +  const [poolPrefs, setPoolPrefs] = useState<PoolPrefs>(readPoolPrefs);
++  // What the page looked like last time, to size the placeholders drawn before the list arrives.
++  const [layoutHint] = useState(readLayoutHint);
    const searchInputRef = useRef<HTMLInputElement>(null);
    // 页头 + tabs 的入场级联（标题 → meta → 动作 → tabs，级差 70ms）
    const revealRef = useRevealGroup<HTMLDivElement>();
-@@ -173,7 +172,14 @@ export function QuotaPage() {
+@@ -173,7 +173,14 @@ export function QuotaPage() {
    const sortNow = sortMode === 'default' ? 0 : tick;
  
    const entries = useMemo(() => classifyQuotaFiles(files), [files]);
@@ -11393,7 +11401,7 @@ index d7168ac1..80078631 100644
    const filteredEntries = useMemo(
      () => filterEntriesBySearch(filterEntriesByTab(entries, tab), search),
      [entries, tab, search]
-@@ -193,9 +199,20 @@ export function QuotaPage() {
+@@ -193,9 +200,20 @@ export function QuotaPage() {
      [filteredEntries, sortMode, resolveNextRecovery]
    );
  
@@ -11417,7 +11425,7 @@ index d7168ac1..80078631 100644
    );
  
    const handleTabChange = useCallback((next: string) => {
-@@ -301,13 +318,15 @@ export function QuotaPage() {
+@@ -301,13 +319,15 @@ export function QuotaPage() {
  
    const canUseActions = !disableControls && !loading && filesGeneration === sessionGeneration;
  
@@ -11434,7 +11442,7 @@ index d7168ac1..80078631 100644
    useEffect(() => {
      if (enableCardEntrance) {
        setCardsAnimated(true);
-@@ -315,8 +334,8 @@ export function QuotaPage() {
+@@ -315,22 +335,46 @@ export function QuotaPage() {
    }, [enableCardEntrance]);
    const cardEntranceDelay = (index: number): number | null => {
      if (!enableCardEntrance) return null;
@@ -11445,8 +11453,21 @@ index d7168ac1..80078631 100644
    };
  
    /* ---------- 渲染 ---------- */
-@@ -324,13 +343,24 @@ export function QuotaPage() {
+ 
    const isEmpty = !loading && filteredEntries.length === 0;
++  // Placeholders only before the first list lands. A refresh keeps what is on screen.
++  const initialLoading = loading && files.length === 0;
++  const skeleton = useMemo(() => skeletonLayout(layoutHint, tab), [layoutHint, tab]);
++
++  // Remember the credential counts so the next load can draw placeholders of the right size.
++  useEffect(() => {
++    if (loading || error || filesGeneration !== sessionGeneration) return;
++    const counts: Partial<Record<QuotaProviderType, number>> = {};
++    entries.forEach((entry) => {
++      counts[entry.type] = (counts[entry.type] ?? 0) + 1;
++    });
++    writeLayoutHint({ counts });
++  }, [entries, error, filesGeneration, loading, sessionGeneration]);
  
    return (
 -    <div className={styles.page} ref={revealRef}>
@@ -11471,7 +11492,7 @@ index d7168ac1..80078631 100644
          onRefreshAll={handleRefreshAll}
        />
  
-@@ -338,7 +368,7 @@ export function QuotaPage() {
+@@ -338,7 +382,7 @@ export function QuotaPage() {
          {/* 提供商导航与搜索工具栏分层，避免不同控件争夺视觉焦点。 */}
          <div className={styles.tabsRow} data-reveal>
            <ProviderTabs
@@ -11480,7 +11501,7 @@ index d7168ac1..80078631 100644
              counts={tabCounts}
              active={tab}
              resolvedTheme={resolvedTheme}
-@@ -346,6 +376,17 @@ export function QuotaPage() {
+@@ -346,6 +390,18 @@ export function QuotaPage() {
            />
          </div>
  
@@ -11493,12 +11514,28 @@ index d7168ac1..80078631 100644
 +          resolvedTheme={resolvedTheme}
 +          onRefresh={handleRefreshAll}
 +          refreshDisabled={disableControls || loading || batchLoading}
++          placeholder={initialLoading ? skeleton.pools : undefined}
 +        />
 +
          <div className={styles.toolbar}>
            <div className={styles.search}>
              <IconSearch size={16} className={styles.searchIcon} aria-hidden="true" />
-@@ -425,24 +466,38 @@ export function QuotaPage() {
+@@ -390,13 +446,7 @@ export function QuotaPage() {
+           </div>
+         )}
+ 
+-        {loading ? (
+-          <div className={styles.grid} aria-hidden="true">
+-            {Array.from({ length: SKELETON_CARD_COUNT }, (_, index) => (
+-              <Skeleton key={index} height={168} rounded={14} />
+-            ))}
+-          </div>
+-        ) : isEmpty ? (
++        {isEmpty ? (
+           <EmptyState
+             title={
+               search.trim()
+@@ -425,24 +475,47 @@ export function QuotaPage() {
              }
            />
          ) : (
@@ -11527,33 +11564,42 @@ index d7168ac1..80078631 100644
 +              onRefresh={(entry) => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
 +              onReset={(entry) => resetQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
 +              onRenamed={() => void loadFiles()}
++              placeholder={initialLoading ? skeleton.ledger : undefined}
 +            />
-+            {cardPageItems.length > 0 && (
-+              <div className={styles.grid}>
-+                {cardPageItems.map((entry, index) => (
-+                  <QuotaCard
-+                    key={`${entry.type}:${getQuotaCacheKey(entry.file)}`}
-+                    entry={entry}
-+                    quota={getQuota(entry)}
-+                    resolvedTheme={resolvedTheme}
-+                    canRefresh={canUseActions && !entry.file.disabled}
-+                    resetting={resettingQuotaName === getQuotaCacheKey(entry.file)}
-+                    entranceDelayMs={cardEntranceDelay(index)}
-+                    onRefresh={() => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
-+                    onReset={() => resetQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
-+                  />
-+                ))}
-+              </div>
-+            )}
++            {initialLoading
++              ? skeleton.cards.length > 0 && (
++                  <div className={styles.grid} aria-hidden="true">
++                    {skeleton.cards.map((type, index) => (
++                      <QuotaCardSkeleton key={index} type={type} resolvedTheme={resolvedTheme} />
++                    ))}
++                  </div>
++                )
++              : cardPageItems.length > 0 && (
++                  <div className={styles.grid}>
++                    {cardPageItems.map((entry, index) => (
++                      <QuotaCard
++                        key={`${entry.type}:${getQuotaCacheKey(entry.file)}`}
++                        entry={entry}
++                        quota={getQuota(entry)}
++                        resolvedTheme={resolvedTheme}
++                        canRefresh={canUseActions && !entry.file.disabled}
++                        resetting={resettingQuotaName === getQuotaCacheKey(entry.file)}
++                        entranceDelayMs={cardEntranceDelay(index)}
++                        onRefresh={() => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
++                        onReset={() => resetQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
++                      />
++                    ))}
++                  </div>
++                )}
 +          </>
          )}
  
 -        {!loading && filteredEntries.length > QUOTA_PAGE_SIZE && (
-+        {!loading && cardEntries.length > QUOTA_PAGE_SIZE && (
++        {!initialLoading && cardEntries.length > QUOTA_PAGE_SIZE && (
            <div className={styles.pagination}>
              <Button
                variant="secondary"
-@@ -456,7 +511,7 @@ export function QuotaPage() {
+@@ -456,7 +529,7 @@ export function QuotaPage() {
                {t('auth_files.pagination_info', {
                  current: currentPage,
                  total: totalPages,
@@ -11562,7 +11608,7 @@ index d7168ac1..80078631 100644
                })}
              </div>
              <Button
-@@ -469,14 +524,6 @@ export function QuotaPage() {
+@@ -469,14 +542,6 @@ export function QuotaPage() {
              </Button>
            </div>
          )}
@@ -11810,7 +11856,7 @@ index c80841fe..c844e53f 100644
    color: var(--text-secondary);
    white-space: nowrap;
 diff --git a/src/features/quota/components/QuotaCard.tsx b/src/features/quota/components/QuotaCard.tsx
-index 64538b54..c96cfa82 100644
+index 64538b54..a047a08e 100644
 --- a/src/features/quota/components/QuotaCard.tsx
 +++ b/src/features/quota/components/QuotaCard.tsx
 @@ -6,6 +6,9 @@
@@ -11823,7 +11869,15 @@ index 64538b54..c96cfa82 100644
  import type { ClaudeQuotaState, ResolvedTheme } from '@/types';
  import { resolveQuotaErrorMessage } from '@/utils/quota';
  import { getQuotaDisplayName } from '@/utils/quota/identity';
-@@ -24,6 +27,19 @@ import { hasClaudeUsageData } from '../providers/claude/data';
+@@ -17,6 +20,7 @@ import {
+ } from '@/features/authFiles/constants';
+ import { bindQuotaClasses } from '../types';
+ import { QUOTA_ADAPTERS, type QuotaCardState } from '../providers';
++import type { QuotaProviderType } from '../providers/types';
+ import { isQuotaRefreshDisabled, type QuotaFileEntry } from '../logic';
+ import { useClaudeResetGrants } from '../providers/claude/ClaudeResetGrants';
+ import { ClaudeResetGrantDetails } from '../providers/claude/ClaudeResetGrantDetails';
+@@ -24,9 +28,81 @@ import { hasClaudeUsageData } from '../providers/claude/data';
  import bodyStyles from './QuotaBody.module.scss';
  import styles from './QuotaCard.module.scss';
  
@@ -11843,7 +11897,69 @@ index 64538b54..c96cfa82 100644
  /** Bind the quota-page styles to the shared rendering contract. */
  const quotaClasses = bindQuotaClasses(bodyStyles, 'QuotaBody.module.scss');
  
-@@ -131,7 +147,7 @@ export function QuotaCard(props: QuotaCardProps) {
++/** The dotted bars with the glimm band over them, while a card's read is out. */
++function QuotaCardReading({ type, label }: { type: QuotaProviderType; label: string }) {
++  return (
++    <div className={styles.skeleton} aria-busy="true">
++      <span className={styles.srOnly}>{label}</span>
++      {[0, 1].map((row) => (
++        <div key={row} className={styles.skeletonRow} aria-hidden="true">
++          <span className={styles.skeletonLabel} style={SKELETON_DOTS} />
++          <span className={styles.skeletonTrack} style={SKELETON_DOTS} />
++        </div>
++      ))}
++      <GlimmSweep
++        palette={glimmPaletteFor(type)}
++        cell={2}
++        floor={0}
++        bandTight={22}
++        className={styles.skeletonGlimm}
++      />
++    </div>
++  );
++}
++
++/**
++ * A card before the credential list has arrived: the real card, header and footer included,
++ * around the same reading body a loading card shows.
++ */
++export function QuotaCardSkeleton({
++  type,
++  resolvedTheme,
++}: {
++  type: QuotaProviderType;
++  resolvedTheme: ResolvedTheme;
++}) {
++  const { t } = useTranslation();
++  const adapter = QUOTA_ADAPTERS[type];
++  const iconSrc = getAuthFileIcon(type, resolvedTheme);
++  return (
++    <article className={styles.card} aria-hidden="true">
++      <header className={styles.head}>
++        <span className={styles.iconWrap}>
++          {iconSrc && <img src={iconSrc} alt="" className={styles.icon} />}
++        </span>
++        <span className={styles.fileName} style={{ visibility: 'hidden' }}>
++          {getTypeLabel(t, type)}
++        </span>
++      </header>
++      <div className={styles.body}>
++        <QuotaCardReading type={type} label={t(`${adapter.i18nPrefix}.loading`)} />
++      </div>
++      <footer className={styles.actionRow}>
++        <span className={styles.actionPill} style={{ visibility: 'hidden' }}>
++          <IconRefreshCw size={13} />
++          {t('auth_files.quota_refresh_single')}
++        </span>
++      </footer>
++    </article>
++  );
++}
++
+ export type QuotaCardProps = {
+   entry: QuotaFileEntry;
+   quota?: QuotaCardState;
+@@ -131,7 +207,7 @@ export function QuotaCard(props: QuotaCardProps) {
              <span className={styles.iconFallback}>{typeLabel.slice(0, 1).toUpperCase()}</span>
            )}
          </span>
@@ -11852,24 +11968,20 @@ index 64538b54..c96cfa82 100644
            {displayName}
          </span>
        </header>
-@@ -152,14 +168,24 @@ export function QuotaCard(props: QuotaCardProps) {
-             <span className={styles.srOnly}>{t(`${adapter.i18nPrefix}.loading`)}</span>
-             {[0, 1].map((row) => (
-               <div key={row} className={styles.skeletonRow} aria-hidden="true">
+@@ -148,18 +224,13 @@ export function QuotaCard(props: QuotaCardProps) {
+             <span className={styles.idleHint}>{t(`${adapter.i18nPrefix}.idle`)}</span>
+           </button>
+         ) : loading && !retainedClaudeUsage ? (
+-          <div className={styles.skeleton} aria-busy="true">
+-            <span className={styles.srOnly}>{t(`${adapter.i18nPrefix}.loading`)}</span>
+-            {[0, 1].map((row) => (
+-              <div key={row} className={styles.skeletonRow} aria-hidden="true">
 -                <span className={styles.skeletonLabel} />
 -                <span className={styles.skeletonTrack} />
-+                <span className={styles.skeletonLabel} style={SKELETON_DOTS} />
-+                <span className={styles.skeletonTrack} style={SKELETON_DOTS} />
-               </div>
-             ))}
-+            <GlimmSweep
-+              palette={glimmPaletteFor(entry.type)}
-+              cell={2}
-+              floor={0}
-+              bandTight={22}
-+              className={styles.skeletonGlimm}
-+            />
-           </div>
+-              </div>
+-            ))}
+-          </div>
++          <QuotaCardReading type={entry.type} label={t(`${adapter.i18nPrefix}.loading`)} />
          ) : status === 'error' ? (
            <div className={styles.errorStrip} role="alert">
 -            {t(`${adapter.i18nPrefix}.load_failed`, { message: errorMessage })}
@@ -11880,7 +11992,7 @@ index 64538b54..c96cfa82 100644
            </div>
          ) : quota && !retainedClaudeUsage ? (
            <adapter.Body
-@@ -193,7 +219,7 @@ export function QuotaCard(props: QuotaCardProps) {
+@@ -193,7 +264,7 @@ export function QuotaCard(props: QuotaCardProps) {
                type="button"
                className={styles.actionPill}
                disabled={claudeReset.blocked}
@@ -12136,12 +12248,164 @@ index 083c9030..b683b064 100644
              {lane.displayName}
            </span>
            {periodLabel && <span className={styles.lanePeriod}>{periodLabel}</span>}
+diff --git a/src/features/quota/layoutHint.ts b/src/features/quota/layoutHint.ts
+new file mode 100644
+index 00000000..ece324db
+--- /dev/null
++++ b/src/features/quota/layoutHint.ts
+@@ -0,0 +1,146 @@
++/**
++ * What the quota page looked like the last time it settled, kept so the next load can draw
++ * placeholders of the same size. The page cannot know how many panels, rows or cards it will
++ * show until the credential list arrives, so a skeleton drawn blind jumps when content lands.
++ * It is a hint only: nothing reads it for anything but sizing.
++ */
++
++import { QUOTA_PAGE_SIZE, QUOTA_TAB_ORDER, type QuotaTabId } from './constants';
++import { LEDGER_PROVIDERS, type LedgerProvider } from './ledger/ledgerModel';
++import { POOL_PROVIDERS, type PoolProvider } from './pool/model';
++import type { QuotaProviderType } from './providers/types';
++
++const STORAGE_KEY = 'quotaPage.layoutHint.v1';
++const MAX_COUNT = 200;
++const MAX_BARS = 4;
++
++/** How one pool panel was laid out: the plan chart with its bars, or the credits chart. */
++export interface PoolLook {
++  kind: 'plan' | 'credits';
++  /** Session and weekly bar rows above the chart. Always 0 for credits. */
++  bars: number;
++  /** Whether the Codex reset notice sat under the summary. */
++  notice: boolean;
++}
++
++export interface QuotaLayoutHint {
++  /** Credentials per provider. */
++  counts: Partial<Record<QuotaProviderType, number>>;
++  pools: Partial<Record<PoolProvider, PoolLook>>;
++}
++
++/** The most common setup, for a browser that has never settled a load. */
++export const DEFAULT_LAYOUT_HINT: QuotaLayoutHint = {
++  counts: { claude: 1, codex: 1 },
++  pools: {},
++};
++
++export const DEFAULT_POOL_LOOK: PoolLook = { kind: 'plan', bars: 2, notice: false };
++
++const isCount = (value: unknown): value is number =>
++  typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_COUNT;
++
++function parseLook(value: unknown): PoolLook | undefined {
++  if (!value || typeof value !== 'object') return undefined;
++  const { kind, bars, notice } = value as Record<string, unknown>;
++  if (kind !== 'plan' && kind !== 'credits') return undefined;
++  if (typeof bars !== 'number' || !Number.isInteger(bars) || bars < 0 || bars > MAX_BARS) {
++    return undefined;
++  }
++  return { kind, bars: kind === 'credits' ? 0 : bars, notice: notice === true };
++}
++
++/** Parses what was stored; anything unexpected falls back to the default. */
++export function parseLayoutHint(raw: string | null): QuotaLayoutHint {
++  if (!raw) return DEFAULT_LAYOUT_HINT;
++  try {
++    const parsed: unknown = JSON.parse(raw);
++    if (!parsed || typeof parsed !== 'object') return DEFAULT_LAYOUT_HINT;
++    const { counts, pools } = parsed as Record<string, unknown>;
++    if (!counts || typeof counts !== 'object') return DEFAULT_LAYOUT_HINT;
++
++    const safeCounts: QuotaLayoutHint['counts'] = {};
++    Object.entries(counts).forEach(([type, count]) => {
++      if (isCount(count) && count > 0) safeCounts[type as QuotaProviderType] = count;
++    });
++    const safePools: QuotaLayoutHint['pools'] = {};
++    POOL_PROVIDERS.forEach((provider) => {
++      const look = parseLook((pools as Record<string, unknown> | undefined)?.[provider]);
++      if (look) safePools[provider] = look;
++    });
++    return { counts: safeCounts, pools: safePools };
++  } catch {
++    return DEFAULT_LAYOUT_HINT;
++  }
++}
++
++export function readLayoutHint(): QuotaLayoutHint {
++  if (typeof window === 'undefined') return DEFAULT_LAYOUT_HINT;
++  try {
++    return parseLayoutHint(window.localStorage.getItem(STORAGE_KEY));
++  } catch {
++    return DEFAULT_LAYOUT_HINT;
++  }
++}
++
++/** Counts replace the old ones; each pool look replaces only its own provider's. */
++export function mergeLayoutHint(
++  current: QuotaLayoutHint,
++  patch: { counts?: QuotaLayoutHint['counts']; pools?: QuotaLayoutHint['pools'] }
++): QuotaLayoutHint {
++  return {
++    counts: patch.counts ?? current.counts,
++    pools: { ...current.pools, ...patch.pools },
++  };
++}
++
++export function writeLayoutHint(patch: Parameters<typeof mergeLayoutHint>[1]) {
++  if (typeof window === 'undefined') return;
++  try {
++    const current = readLayoutHint();
++    const next = mergeLayoutHint(current, patch);
++    const serialized = JSON.stringify(next);
++    if (serialized !== JSON.stringify(current)) {
++      window.localStorage.setItem(STORAGE_KEY, serialized);
++    }
++  } catch {
++    // A hint that cannot be saved only costs a jump next time.
++  }
++}
++
++export interface PoolPlaceholder {
++  provider: PoolProvider;
++  look: PoolLook;
++  /** Credentials in the pool, for the segment count and the header. */
++  accounts: number;
++}
++
++export interface SkeletonLayout {
++  pools: PoolPlaceholder[];
++  /** Ledger rows per provider. */
++  ledger: Partial<Record<LedgerProvider, number>>;
++  /** One entry per card, for every provider without a ledger, one page at most. */
++  cards: QuotaProviderType[];
++}
++
++const inTab = (tab: QuotaTabId, type: string) => tab === 'all' || tab === type;
++
++/** What to draw while the credential list loads, from the last settled layout and the tab. */
++export function skeletonLayout(hint: QuotaLayoutHint, tab: QuotaTabId): SkeletonLayout {
++  const countOf = (type: QuotaProviderType) => hint.counts[type] ?? 0;
++  const pools = POOL_PROVIDERS.filter(
++    (provider) => inTab(tab, provider) && countOf(provider) > 0
++  ).map((provider) => ({
++    provider,
++    look: hint.pools[provider] ?? DEFAULT_POOL_LOOK,
++    accounts: countOf(provider),
++  }));
++  const ledger: SkeletonLayout['ledger'] = {};
++  LEDGER_PROVIDERS.forEach((provider) => {
++    if (inTab(tab, provider) && countOf(provider) > 0) ledger[provider] = countOf(provider);
++  });
++  const cards = QUOTA_TAB_ORDER.filter(
++    (type) => inTab(tab, type) && !(LEDGER_PROVIDERS as readonly string[]).includes(type)
++  ).flatMap((type) => Array.from({ length: countOf(type) }, () => type));
++  return { pools, ledger, cards: cards.slice(0, QUOTA_PAGE_SIZE) };
++}
 diff --git a/src/features/quota/ledger/QuotaLedger.module.scss b/src/features/quota/ledger/QuotaLedger.module.scss
 new file mode 100644
-index 00000000..97cfe886
+index 00000000..370f22c1
 --- /dev/null
 +++ b/src/features/quota/ledger/QuotaLedger.module.scss
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,431 @@
 +/* Ledger tables under the pool charts, one card per provider. */
 +
 +.ledger {
@@ -12219,9 +12483,34 @@ index 00000000..97cfe886
 +}
 +
 +.table {
++  position: relative;
 +  display: flex;
 +  flex-direction: column;
 +  min-width: 0;
++}
++
++/* The glimm band over rows still waiting on their read. */
++.glimm {
++  position: absolute;
++  inset: 0;
++  width: 100%;
++  height: 100%;
++  pointer-events: none;
++}
++
++/* Hidden words keep their size; a faint block stands in for them. */
++.ghostText {
++  position: relative;
++  color: transparent;
++  user-select: none;
++
++  &::after {
++    content: '';
++    position: absolute;
++    inset: 0.2em 0;
++    border-radius: 3px;
++    background: color-mix(in srgb, var(--text-primary) 9%, transparent);
++  }
 +}
 +
 +.row {
@@ -12409,6 +12698,12 @@ index 00000000..97cfe886
 +  align-items: center;
 +}
 +
++/* Two grants stack inside the height of a read row, so their late arrival does not grow it. */
++.resetLine .iconButton {
++  width: 32px;
++  height: 32px;
++}
++
 +.resetKind {
 +  position: relative;
 +  cursor: help;
@@ -12544,10 +12839,10 @@ index 00000000..97cfe886
 +}
 diff --git a/src/features/quota/ledger/QuotaLedger.tsx b/src/features/quota/ledger/QuotaLedger.tsx
 new file mode 100644
-index 00000000..86677aad
+index 00000000..9aeba22a
 --- /dev/null
 +++ b/src/features/quota/ledger/QuotaLedger.tsx
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,576 @@
 +/**
 + * Ledger: one table per provider under the pool charts. Each row is a credential with its two
 + * main limits, its banked resets, and actions. Providers without a ledger keep their cards.
@@ -12564,6 +12859,8 @@ index 00000000..86677aad
 +  IconPencil,
 +  IconZap,
 +} from '@/components/ui/icons';
++import { GlimmSweep } from '@/components/ui/GlimmSweep';
++import { glimmPaletteFor } from '@/components/ui/glimmPalettes';
 +import { useNow } from '@/hooks/useNow';
 +import type { AuthFileItem, ClaudeQuotaState, CodexQuotaState, ResolvedTheme } from '@/types';
 +import { authFilesApi } from '@/services/api';
@@ -12603,13 +12900,24 @@ index 00000000..86677aad
 +  onReset: (entry: QuotaFileEntry) => void;
 +  /** Called after a custom name is saved, so the file list can be read again. */
 +  onRenamed: () => void;
++  /**
++   * Rows to draw per provider before the credential list has arrived, from the last settled
++   * layout. They are this same ledger's rows with their words hidden.
++   */
++  placeholder?: Partial<Record<LedgerProvider, number>>;
 +}
++
++/** A row whose read has not landed has no numbers yet, so it shows ghost cells. */
++const awaitingRead = (quota: LedgerQuota | undefined): boolean =>
++  (quota?.status === 'loading' || (quota?.status ?? 'idle') === 'idle') &&
++  !(quota?.windows?.length ?? 0);
 +
 +export function QuotaLedger(props: QuotaLedgerProps) {
 +  const groups = LEDGER_PROVIDERS.map((provider) => ({
 +    provider,
 +    entries: props.entries.filter((entry) => entry.type === provider),
-+  })).filter((group) => group.entries.length > 0);
++    ghostRows: props.placeholder?.[provider],
++  })).filter((group) => group.entries.length > 0 || (group.ghostRows ?? 0) > 0);
 +
 +  return (
 +    <div className={styles.ledger}>
@@ -12620,13 +12928,29 @@ index 00000000..86677aad
 +  );
 +}
 +
-+function LedgerGroup(props: QuotaLedgerProps & { provider: LedgerProvider }) {
-+  const { provider, entries, quotaFor, resolvedTheme } = props;
++function LedgerGroup(
++  props: QuotaLedgerProps & { provider: LedgerProvider; ghostRows: number | undefined }
++) {
++  const { provider, entries, quotaFor, resolvedTheme, ghostRows } = props;
 +  const { t, i18n } = useTranslation();
 +  const nowMs = useNow();
 +  const [collapsed, setCollapsed] = useState(false);
 +  const quotas = entries.map((entry) => quotaFor(entry) as LedgerQuota | undefined);
 +  const columns = ledgerColumns(provider, quotas);
++  // Any row still without numbers gets the glimm band over the table, like the pool panels.
++  const reading = ghostRows !== undefined || quotas.some(awaitingRead);
++  // While a read is out, the columns are only guesses (a raw id like "seven-day"), so their
++  // headers stay as blocks rather than flipping to real names. Once nothing is waiting they
++  // show their names, even if every read failed.
++  const named = !reading || quotas.some((quota) => (quota?.windows?.length ?? 0) > 0);
++  // Pool totals only count rows whose read has finished, which lags the rows showing numbers
++  // (a row can have windows while still marked loading). Until then the header keeps its space.
++  const settling =
++    ghostRows !== undefined ||
++    quotas.some((quota) => {
++      const status = quota?.status ?? 'idle';
++      return status === 'idle' || status === 'loading';
++    });
 +
 +  const accounts = entries.flatMap((entry, index) => {
 +    const account = buildPoolAccount(
@@ -12669,7 +12993,7 @@ index 00000000..86677aad
 +        <span className={styles.groupTitle}>
 +          {icon && <img src={icon} alt="" className={styles.groupIcon} />}
 +          <span className={styles.groupName}>{t(`quota_ledger.provider_${provider}`)}</span>
-+          <span className={styles.groupCount}>{entries.length}</span>
++          <span className={styles.groupCount}>{ghostRows ?? entries.length}</span>
 +        </span>
 +        {accounts.length > 0 && (
 +          <span className={styles.groupStat}>
@@ -12679,6 +13003,24 @@ index 00000000..86677aad
 +        {soonest !== null && (
 +          <span className={styles.groupReset}>
 +            {t('quota_pool.next_reset')} +{Math.round(gain)}% · {formatMoment(soonest)}
++          </span>
++        )}
++        {/* Until the first numbers land, hold the space the pool total will take: on a narrow
++            screen these wrap onto extra lines and would push the table down. */}
++        {accounts.length === 0 && settling && (
++          <span className={styles.groupStat} aria-hidden="true">
++            <span className={styles.ghostText}>
++              {`100% ${t('quota_ledger.of_pool', { capacity: (ghostRows ?? entries.length) * 100 })}`}
++            </span>
++          </span>
++        )}
++        {/* The first accounts read may all be full, with no reset yet: keep the space while
++            the rest are still out. */}
++        {soonest === null && settling && (
++          <span className={styles.groupReset} aria-hidden="true">
++            <span className={styles.ghostText}>
++              {`${t('quota_pool.next_reset')} +29% · Sun, 11:14 AM`}
++            </span>
 +          </span>
 +        )}
 +        <button
@@ -12698,7 +13040,11 @@ index 00000000..86677aad
 +            <span role="columnheader">{t('quota_ledger.credential')}</span>
 +            {columns.map((column) => (
 +              <span key={column.id} role="columnheader">
-+                {columnLabel(column)}
++                {named ? (
++                  columnLabel(column)
++                ) : (
++                  <span className={styles.ghostText}>{t('quota_ledger.credential')}</span>
++                )}
 +              </span>
 +            ))}
 +            <span role="columnheader">{t('quota_ledger.resets')}</span>
@@ -12706,20 +13052,80 @@ index 00000000..86677aad
 +              {t('quota_ledger.actions')}
 +            </span>
 +          </div>
-+          {entries.map((entry, index) => (
-+            <LedgerRow
-+              key={getQuotaCacheKey(entry.file)}
-+              {...props}
-+              entry={entry}
-+              quota={quotas[index]}
-+              columns={columns}
-+              icon={icon}
-+              nowMs={nowMs}
++          {ghostRows !== undefined
++            ? Array.from({ length: ghostRows }, (_, index) => (
++                <LedgerGhostRow key={index} provider={provider} columns={columns} />
++              ))
++            : entries.map((entry, index) => (
++                <LedgerRow
++                  key={getQuotaCacheKey(entry.file)}
++                  {...props}
++                  entry={entry}
++                  quota={quotas[index]}
++                  columns={columns}
++                  icon={icon}
++                  nowMs={nowMs}
++                />
++              ))}
++          {reading && (
++            <GlimmSweep
++              palette={glimmPaletteFor(provider)}
++              cell={3}
++              bandTight={30}
++              className={styles.glimm}
 +            />
-+          ))}
++          )}
 +        </div>
 +      )}
 +    </section>
++  );
++}
++
++/** One cell with its words hidden: the same value, bar and countdown boxes as a read cell. */
++function GhostCell() {
++  const { t } = useTranslation();
++  return (
++    <span className={styles.cell} role="cell" aria-hidden="true">
++      <span className={styles.cellValue}>
++        <span className={styles.ghostText}>{t('quota_ledger.left', { percent: 100 })}</span>
++      </span>
++      <span className={styles.track} />
++      <span className={styles.cellReset}>
++        <span className={styles.ghostText}>{t('quota_ledger.resets_in', { time: '0h 00m' })}</span>
++      </span>
++    </span>
++  );
++}
++
++/** A credential row before its credential is known: the real row, with nothing in it yet. */
++function LedgerGhostRow({
++  provider,
++  columns,
++}: {
++  provider: LedgerProvider;
++  columns: LedgerColumn[];
++}) {
++  const { t } = useTranslation();
++  return (
++    <div className={styles.row} role="row" aria-hidden="true">
++      <span className={styles.credential} role="cell">
++        <span className={styles.credName}>
++          <span className={styles.ghostText}>{ledgerName('claude-account', provider)}</span>
++        </span>
++        <span className={styles.credMeta}>
++          <span className={styles.ghostText}>
++            {`${t(`quota_ledger.provider_${provider}`)} · ${t('quota_ledger.reading')}`}
++          </span>
++        </span>
++      </span>
++      {columns.map((column) => (
++        <GhostCell key={column.id} />
++      ))}
++      <span className={styles.resets} role="cell" />
++      <span className={styles.actions} role="cell">
++        <span className={styles.iconButton} />
++      </span>
++    </div>
 +  );
 +}
 +
@@ -12839,6 +13245,7 @@ index 00000000..86677aad
 +    cells = columns.map((column) => {
 +      const cell = ledgerCell(quota, column.id, nowMs);
 +      if (!cell) {
++        if (awaitingRead(quota)) return <GhostCell key={column.id} />;
 +        return (
 +          <span key={column.id} className={styles.cell} role="cell">
 +            <span className={styles.cellEmpty}>{status === 'idle' ? '' : '—'}</span>
@@ -13127,54 +13534,48 @@ index 00000000..6160eca5
 +  /\b(model|fable|opus|sonnet|haiku)\b/i.test(label) ? 'model' : 'account';
 diff --git a/src/features/quota/pool/CodexResetNotice.tsx b/src/features/quota/pool/CodexResetNotice.tsx
 new file mode 100644
-index 00000000..5f9616ee
+index 00000000..208a4284
 --- /dev/null
 +++ b/src/features/quota/pool/CodexResetNotice.tsx
-@@ -0,0 +1,86 @@
-+import { useEffect, useState } from 'react';
+@@ -0,0 +1,80 @@
 +import { useTranslation } from 'react-i18next';
-+import { codexResetsApi, type CodexResets } from '@/services/api/codexResets';
++import type { CodexResets } from '@/services/api/codexResets';
 +import { describeCodexResets } from './codexResetSummary';
 +import styles from './QuotaPool.module.scss';
 +
-+const REFRESH_MS = 10 * 60_000;
-+
-+function useCodexResets(): CodexResets | null {
-+  const [resets, setResets] = useState<CodexResets | null>(null);
-+  useEffect(() => {
-+    let cancelled = false;
-+    const load = () => {
-+      if (document.hidden) return;
-+      codexResetsApi
-+        .get()
-+        .then((next) => {
-+          if (!cancelled) setResets(next);
-+        })
-+        .catch(() => {});
-+    };
-+    load();
-+    const timer = window.setInterval(load, REFRESH_MS);
-+    document.addEventListener('visibilitychange', load);
-+    return () => {
-+      cancelled = true;
-+      window.clearInterval(timer);
-+      document.removeEventListener('visibilitychange', load);
-+    };
-+  }, []);
-+  return resets;
++/**
++ * An invisible notice, so the panel does not grow when the real one arrives. It holds a
++ * sentence of typical length rather than one blank line, so it wraps over as many lines as the
++ * real notice does on a narrow screen.
++ */
++export function CodexResetNoticeSpacer() {
++  const { t } = useTranslation();
++  const sample = t('quota_pool.reset_last_every', {
++    when: 'Sun, Nov 15, 4:02 PM',
++    kind: t('quota_pool.reset_type_regular'),
++    days: '9.0',
++  });
++  return (
++    <p className={styles.resetNoteQuiet} aria-hidden="true" style={{ visibility: 'hidden' }}>
++      {sample} {t('quota_pool.reset_source', { name: 'Codex Resets' })}
++    </p>
++  );
 +}
 +
 +export interface CodexResetNoticeProps {
++  /** Null until read, or when the server has no such data. */
++  resets: CodexResets | null;
++  /** Still being fetched, and expected to show a notice: hold its space. */
++  pending?: boolean;
 +  nowMs: number;
 +  locale: string;
 +}
 +
 +/** OpenAI's Codex limit resets: announced, expected, or the last one. Nothing on a stock server. */
-+export function CodexResetNotice({ nowMs, locale }: CodexResetNoticeProps) {
++export function CodexResetNotice({ resets, pending, nowMs, locale }: CodexResetNoticeProps) {
 +  const { t } = useTranslation();
-+  const resets = useCodexResets();
 +  const notice = resets ? describeCodexResets(resets, nowMs) : null;
-+  if (!resets || !notice) return null;
++  if (!resets || !notice) return pending ? <CodexResetNoticeSpacer /> : null;
 +
 +  const formatWhen = (ms: number) =>
 +    new Date(ms).toLocaleString(locale, {
@@ -13219,11 +13620,12 @@ index 00000000..5f9616ee
 +}
 diff --git a/src/features/quota/pool/CreditsPanel.tsx b/src/features/quota/pool/CreditsPanel.tsx
 new file mode 100644
-index 00000000..ca695240
+index 00000000..845850bd
 --- /dev/null
 +++ b/src/features/quota/pool/CreditsPanel.tsx
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,169 @@
 +import { useTranslation } from 'react-i18next';
++import type { CodexResets } from '@/services/api/codexResets';
 +import { burnRatePerHour, drainSeries, recordedRefills, recordedSeries } from './model';
 +import type { PoolSample } from './model';
 +import {
@@ -13253,6 +13655,9 @@ index 00000000..ca695240
 +  nowMs: number;
 +  locale: string;
 +  fromCollector: boolean;
++  resets: CodexResets | null;
++  /** The resets are still being fetched and a notice is expected: hold its space. */
++  noticePending: boolean;
 +}
 +
 +/** Codex in credits: the balance, when it runs out at the current spend, and its history. */
@@ -13335,7 +13740,12 @@ index 00000000..ca695240
 +        </dl>
 +      </div>
 +
-+      <CodexResetNotice nowMs={nowMs} locale={locale} />
++      <CodexResetNotice
++        resets={props.resets}
++        pending={props.noticePending}
++        nowMs={nowMs}
++        locale={locale}
++      />
 +
 +      <PoolChart
 +        provider="codex"
@@ -13471,10 +13881,10 @@ index 00000000..7d2d5a4a
 +}
 diff --git a/src/features/quota/pool/PoolBars.module.scss b/src/features/quota/pool/PoolBars.module.scss
 new file mode 100644
-index 00000000..8b6759d0
+index 00000000..102ccb0b
 --- /dev/null
 +++ b/src/features/quota/pool/PoolBars.module.scss
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,169 @@
 +.bars {
 +  display: flex;
 +  flex-direction: column;
@@ -13607,6 +14017,26 @@ index 00000000..8b6759d0
 +  font-variant-numeric: tabular-nums;
 +}
 +
++/* Loading stand-ins: the real boxes, with the words and fills left out. */
++
++.ghostText {
++  position: relative;
++  color: transparent;
++  user-select: none;
++
++  &::after {
++    content: '';
++    position: absolute;
++    inset: 0.2em 0;
++    border-radius: 3px;
++    background: color-mix(in srgb, var(--text-primary) 9%, transparent);
++  }
++}
++
++.ghostSegment {
++  background: color-mix(in srgb, var(--pool-line) 9%, transparent);
++}
++
 +.chip {
 +  position: absolute;
 +  top: 50%;
@@ -13626,10 +14056,10 @@ index 00000000..8b6759d0
 +}
 diff --git a/src/features/quota/pool/PoolBars.tsx b/src/features/quota/pool/PoolBars.tsx
 new file mode 100644
-index 00000000..2ad4e318
+index 00000000..b7bec6f1
 --- /dev/null
 +++ b/src/features/quota/pool/PoolBars.tsx
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,132 @@
 +import type { CSSProperties } from 'react';
 +import { useTranslation } from 'react-i18next';
 +import { IconRefreshCw } from '@/components/ui/icons';
@@ -13687,6 +14117,43 @@ index 00000000..2ad4e318
 +  );
 +}
 +
++const GHOST_WINDOWS = ['session', 'weekly'] as const;
++
++/**
++ * The bars with their text hidden, for a panel whose read is still out. It uses the real row
++ * classes, so it is exactly as tall as the bars it stands in for.
++ */
++export function PoolBarsGhost({ rows, segments }: { rows: number; segments: number }) {
++  const { t } = useTranslation();
++  if (rows <= 0) return null;
++  return (
++    <div className={styles.bars}>
++      {GHOST_WINDOWS.slice(0, rows).map((window) => (
++        <div key={window} className={styles.row}>
++          <div className={styles.head}>
++            <span className={styles.window}>
++              <span className={styles.ghostText}>{t(`quota_pool.bars_${window}`)}</span>
++            </span>
++            <span className={styles.big}>
++              <strong>
++                <span className={styles.ghostText}>00%</span>
++              </strong>
++            </span>
++            <span className={styles.gain}>
++              <span className={styles.ghostText}>+00%</span>
++            </span>
++          </div>
++          <div className={styles.track}>
++            {Array.from({ length: Math.max(1, segments) }, (_, index) => (
++              <div key={index} className={`${styles.segment} ${styles.ghostSegment}`} />
++            ))}
++          </div>
++        </div>
++      ))}
++    </div>
++  );
++}
++
 +/**
 + * Session (five-hour) and Weekly bars, one segment per account. The white tick marks how much
 + * of the window is still to run: fill reaching past it means that account is ahead of pace.
@@ -13727,10 +14194,10 @@ index 00000000..2ad4e318
 +}
 diff --git a/src/features/quota/pool/PoolChart.tsx b/src/features/quota/pool/PoolChart.tsx
 new file mode 100644
-index 00000000..cdab610f
+index 00000000..6c18f283
 --- /dev/null
 +++ b/src/features/quota/pool/PoolChart.tsx
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,294 @@
 +import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 +import { useTranslation } from 'react-i18next';
 +import {
@@ -13744,7 +14211,9 @@ index 00000000..cdab610f
 +import { DitherArea } from './DitherArea';
 +import styles from './QuotaPool.module.scss';
 +
-+const HEIGHT = 340;
++/** Also the height of the placeholder chart, so loading and loaded panels match. */
++export const POOL_CHART_HEIGHT = 340;
++const HEIGHT = POOL_CHART_HEIGHT;
 +const PAD = { top: 44, right: 12, bottom: 36, left: 62 };
 +const HOUR_MS = 3_600_000;
 +const MIN_LABEL_GAP_PX = 38;
@@ -14025,18 +14494,47 @@ index 00000000..cdab610f
 +}
 diff --git a/src/features/quota/pool/PoolStates.module.scss b/src/features/quota/pool/PoolStates.module.scss
 new file mode 100644
-index 00000000..bc7e1f52
+index 00000000..cc784c46
 --- /dev/null
 +++ b/src/features/quota/pool/PoolStates.module.scss
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,156 @@
 +@use '../../../styles/mixins' as *;
 +
++/* The stage takes its height from the ghost layout inside it: the same boxes as the loaded
++ * panel, so nothing moves when the first read lands. */
 +.stage {
 +  position: relative;
-+  height: 300px;
-+  margin-top: 4px;
 +  border-radius: 10px;
 +  overflow: hidden;
++}
++
++.ghost {
++  pointer-events: none;
++}
++
++.stage[data-state='failed'] .ghost {
++  opacity: 0.35;
++}
++
++/* Hidden words keep their size; a faint block stands in for them. */
++.ghostText {
++  position: relative;
++  color: transparent;
++  user-select: none;
++
++  &::after {
++    content: '';
++    position: absolute;
++    inset: 0.2em 0;
++    border-radius: 3px;
++    background: color-mix(in srgb, var(--text-primary) 9%, transparent);
++  }
++}
++
++.ghostChart {
++  position: absolute;
++  inset: 0;
++  border-radius: 8px;
 +}
 +
 +.canvas {
@@ -14060,14 +14558,14 @@ index 00000000..bc7e1f52
 +  color: var(--text-secondary);
 +}
 +
-+.empty {
++.failed {
++  position: absolute;
++  inset: 0;
 +  display: flex;
 +  flex-direction: column;
 +  align-items: center;
 +  justify-content: center;
 +  gap: 8px;
-+  height: 300px;
-+  margin-top: 4px;
 +  text-align: center;
 +}
 +
@@ -14158,64 +14656,341 @@ index 00000000..bc7e1f52
 +}
 diff --git a/src/features/quota/pool/PoolStates.tsx b/src/features/quota/pool/PoolStates.tsx
 new file mode 100644
-index 00000000..d82132da
+index 00000000..5c55549d
 --- /dev/null
 +++ b/src/features/quota/pool/PoolStates.tsx
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,157 @@
++import type { ReactNode } from 'react';
 +import { useTranslation } from 'react-i18next';
 +import { IconRefreshCw } from '@/components/ui/icons';
 +import { GlimmSweep } from '@/components/ui/GlimmSweep';
 +import { glimmPaletteFor } from '@/components/ui/glimmPalettes';
 +import { fillStyle } from '@/lib/dither';
++import type { PoolLook } from '../layoutHint';
++import { CodexResetNoticeSpacer } from './CodexResetNotice';
 +import type { PoolProvider } from './model';
++import { PoolBarsGhost } from './PoolBars';
++import { POOL_CHART_HEIGHT } from './PoolChart';
++import poolStyles from './QuotaPool.module.scss';
 +import styles from './PoolStates.module.scss';
 +
++const CHART_FILL = fillStyle('hatched', {
++  color: 'color-mix(in oklab, var(--pool-line) 8%, transparent)',
++  cell: 3,
++});
++
++const Ghost = ({ children }: { children: ReactNode }) => (
++  <span className={styles.ghostText}>{children}</span>
++);
++
++export interface PoolGhostProps {
++  provider: PoolProvider;
++  /** How the panel looked last time, so the stand-in is the same size as what replaces it. */
++  look: PoolLook;
++  /** One bar segment per account in the pool. */
++  segments: number;
++}
++
++/**
++ * The body of a pool panel with its words hidden: the summary, bars, chart and legend in their
++ * real classes, so the panel is as tall before its first read as after it.
++ */
++function PoolGhost({ provider, look, segments }: PoolGhostProps) {
++  const { t } = useTranslation();
++  const credits = look.kind === 'credits';
++  const stats = credits
++    ? [t('quota_pool.credits_run_out'), t('quota_pool.spend_last', { hours: 3 })]
++    : [
++        t('quota_pool.pool_empty'),
++        t('quota_pool.first_empty'),
++        t('quota_pool.next_reset'),
++        t('quota_pool.burn_last', { hours: 3 }),
++      ];
++
++  return (
++    <div className={styles.ghost} aria-hidden="true">
++      <div className={poolStyles.summary}>
++        <div className={poolStyles.total}>
++          <strong>
++            <Ghost>{credits ? '000' : '00%'}</Ghost>
++          </strong>
++          <span>
++            <Ghost>
++              {credits ? t('quota_pool.credits_left') : t('quota_pool.of', { capacity: 100 })}
++            </Ghost>
++          </span>
++        </div>
++        <dl className={poolStyles.stats}>
++          {stats.map((label) => (
++            <div key={label}>
++              <dt>
++                <Ghost>{label}</Ghost>
++              </dt>
++              <dd>
++                <Ghost>Mon, 12:00 PM</Ghost>
++              </dd>
++            </div>
++          ))}
++        </dl>
++      </div>
++
++      {!credits && <PoolBarsGhost rows={look.bars} segments={segments} />}
++      {provider === 'codex' && look.notice && <CodexResetNoticeSpacer />}
++
++      <div className={poolStyles.chart} style={{ height: POOL_CHART_HEIGHT }}>
++        <span className={styles.ghostChart} style={CHART_FILL} />
++      </div>
++
++      <footer className={poolStyles.legend}>
++        <span className={poolStyles.legendTitle}>
++          <Ghost>{t(credits ? 'quota_pool.credits' : 'quota_pool.pool')}</Ghost>
++        </span>
++        <span className={poolStyles.legendItem}>
++          <Ghost>{t('quota_pool.recorded')}</Ghost>
++        </span>
++        <span className={poolStyles.legendItem}>
++          <Ghost>{t('quota_pool.projected')}</Ghost>
++        </span>
++        <span className={poolStyles.legendNote}>
++          <Ghost>
++            {credits
++              ? `${t('quota_pool.note_collector')} ${t('quota_pool.note_credits')}`
++              : t('quota_pool.note_collector')}
++          </Ghost>
++        </span>
++      </footer>
++    </div>
++  );
++}
++
 +/** Stands in for the summary and chart while a provider's first read is out. */
-+export function PoolLoading({ provider }: { provider: PoolProvider }) {
++export function PoolLoading(props: PoolGhostProps) {
 +  const { t } = useTranslation();
 +  return (
 +    <div className={styles.stage} role="status" aria-busy="true">
-+      <GlimmSweep palette={glimmPaletteFor(provider)} className={styles.canvas} />
++      <PoolGhost {...props} />
++      <GlimmSweep palette={glimmPaletteFor(props.provider)} className={styles.canvas} />
 +      <span className={styles.label}>{t('quota_pool.reading')}</span>
 +    </div>
 +  );
 +}
 +
-+/** Every account failed to read: a dithered gauge, the reason and a retry. */
++/** Every account failed to read: the dimmed layout, a dithered gauge, the reason and a retry. */
 +export function PoolReadFailed({
 +  message,
 +  onRefresh,
 +  disabled,
-+}: {
++  ...ghost
++}: PoolGhostProps & {
 +  message?: string;
 +  onRefresh?: () => void;
 +  disabled?: boolean;
 +}) {
 +  const { t } = useTranslation();
 +  return (
-+    <div className={styles.empty} role="alert">
-+      <span className={styles.gauge} aria-hidden="true">
-+        <span
-+          className={styles.gaugeFill}
-+          style={fillStyle('gradient', {
-+            color: 'color-mix(in oklab, var(--pool-line) 70%, transparent)',
-+            cell: 3,
-+            edge: 'bottom',
-+            length: 12,
-+            from: 0.9,
-+            to: 0.08,
-+          })}
-+        />
-+        <span className={styles.gaugeNeedle} />
-+      </span>
-+      <strong className={styles.emptyTitle}>{t('quota_pool.read_failed_title')}</strong>
-+      <span className={styles.emptyHint}>{message || t('quota_pool.read_failed_hint')}</span>
-+      {onRefresh && (
-+        <button type="button" className={styles.retry} onClick={onRefresh} disabled={disabled}>
-+          <IconRefreshCw size={14} aria-hidden="true" />
-+          {t('quota_pool.refresh_now')}
++    <div className={styles.stage} data-state="failed" role="alert">
++      <PoolGhost {...ghost} />
++      <div className={styles.failed}>
++        <span className={styles.gauge} aria-hidden="true">
++          <span
++            className={styles.gaugeFill}
++            style={fillStyle('gradient', {
++              color: 'color-mix(in oklab, var(--pool-line) 70%, transparent)',
++              cell: 3,
++              edge: 'bottom',
++              length: 12,
++              from: 0.9,
++              to: 0.08,
++            })}
++          />
++          <span className={styles.gaugeNeedle} />
++        </span>
++        <strong className={styles.emptyTitle}>{t('quota_pool.read_failed_title')}</strong>
++        <span className={styles.emptyHint}>{message || t('quota_pool.read_failed_hint')}</span>
++        {onRefresh && (
++          <button type="button" className={styles.retry} onClick={onRefresh} disabled={disabled}>
++            <IconRefreshCw size={14} aria-hidden="true" />
++            {t('quota_pool.refresh_now')}
++          </button>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/src/features/quota/pool/PoolToolbar.tsx b/src/features/quota/pool/PoolToolbar.tsx
+new file mode 100644
+index 00000000..603a6841
+--- /dev/null
++++ b/src/features/quota/pool/PoolToolbar.tsx
+@@ -0,0 +1,171 @@
++import { useEffect, useRef, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { IconChevronLeft } from '@/components/ui/icons';
++import { Select } from '@/components/ui/Select';
++import { BURN_WINDOWS, FUTURE_USAGE, POOL_MODES, type FutureUsage, type PoolPrefs } from './prefs';
++import styles from './QuotaPool.module.scss';
++
++const DAY_MS = 24 * 3_600_000;
++
++export interface PoolToolbarAccount {
++  key: string;
++  name: string;
++  /** What the menu shows beside the name: what is left, the credits, or "unread". */
++  value: string;
++}
++
++export interface PoolToolbarProps {
++  prefs: PoolPrefs;
++  onUpdate: (patch: Partial<PoolPrefs>) => void;
++  accounts: PoolToolbarAccount[];
++  range: { startMs: number; endMs: number };
++  weekOffset: number;
++  onWeekOffsetChange: (offset: number) => void;
++  locale: string;
++}
++
++/** The controls over the pool charts. Nothing here depends on a read, so it shows while loading. */
++export function PoolToolbar(props: PoolToolbarProps) {
++  const { prefs, onUpdate, accounts, range, weekOffset, onWeekOffsetChange, locale } = props;
++  const { t } = useTranslation();
++  const [accountsOpen, setAccountsOpen] = useState(false);
++  const accountsRef = useRef<HTMLDivElement>(null);
++
++  useEffect(() => {
++    if (!accountsOpen) return;
++    const close = (event: PointerEvent) => {
++      if (!accountsRef.current?.contains(event.target as Node)) setAccountsOpen(false);
++    };
++    const escape = (event: KeyboardEvent) => {
++      if (event.key === 'Escape') setAccountsOpen(false);
++    };
++    document.addEventListener('pointerdown', close);
++    document.addEventListener('keydown', escape);
++    return () => {
++      document.removeEventListener('pointerdown', close);
++      document.removeEventListener('keydown', escape);
++    };
++  }, [accountsOpen]);
++
++  const formatDay = (ms: number) =>
++    new Date(ms).toLocaleDateString(locale, { month: 'short', day: 'numeric' });
++
++  const toggleAccount = (key: string) => {
++    const excluded = prefs.excluded.includes(key)
++      ? prefs.excluded.filter((item) => item !== key)
++      : [...prefs.excluded, key];
++    onUpdate({ excluded });
++  };
++
++  return (
++    <div className={styles.toolbar}>
++      <div className={styles.segmented} role="group" aria-label={t('quota_pool.view_label')}>
++        {POOL_MODES.map((mode) => (
++          <button
++            key={mode}
++            type="button"
++            className={prefs.mode === mode ? styles.segmentActive : styles.segment}
++            aria-pressed={prefs.mode === mode}
++            onClick={() => onUpdate({ mode })}
++          >
++            {t(`quota_pool.mode_${mode}`)}
++          </button>
++        ))}
++      </div>
++
++      <div className={styles.controlGroup}>
++        <span className={styles.controlLabel}>{t('quota_pool.burn_rate')}</span>
++        <div className={styles.segmented} role="group" aria-label={t('quota_pool.burn_rate')}>
++          {BURN_WINDOWS.map((hours) => (
++            <button
++              key={hours}
++              type="button"
++              className={prefs.burnHours === hours ? styles.segmentActive : styles.segment}
++              aria-pressed={prefs.burnHours === hours}
++              onClick={() => onUpdate({ burnHours: hours })}
++            >
++              {`${hours}h`}
++            </button>
++          ))}
++        </div>
++      </div>
++
++      <div className={styles.controlGroup}>
++        <span className={styles.controlLabel}>{t('quota_pool.future_usage')}</span>
++        <div className={styles.futureSelect}>
++          <Select
++            value={prefs.future}
++            options={(Object.keys(FUTURE_USAGE) as FutureUsage[]).map((value) => ({
++              value,
++              label: t(`quota_pool.future_${value}`),
++            }))}
++            onChange={(value) => onUpdate({ future: value as FutureUsage })}
++            ariaLabel={t('quota_pool.future_usage')}
++            size="sm"
++          />
++        </div>
++      </div>
++
++      <div className={styles.accounts} ref={accountsRef}>
++        <button
++          type="button"
++          className={styles.ghostButton}
++          aria-expanded={accountsOpen}
++          onClick={() => setAccountsOpen((open) => !open)}
++        >
++          {t('quota_pool.accounts')}
 +        </button>
-+      )}
++        {accountsOpen && (
++          <div className={styles.accountsMenu}>
++            {accounts.map((account) => (
++              <label key={account.key} className={styles.accountRow}>
++                <input
++                  type="checkbox"
++                  checked={!prefs.excluded.includes(account.key)}
++                  onChange={() => toggleAccount(account.key)}
++                />
++                <span className={styles.accountName} data-sensitive title={account.name}>
++                  {account.name}
++                </span>
++                <span className={styles.accountValue}>{account.value}</span>
++              </label>
++            ))}
++          </div>
++        )}
++      </div>
++
++      <div className={styles.dateNav}>
++        <span className={styles.controlLabel}>
++          {t('quota_pool.range', {
++            start: formatDay(range.startMs),
++            end: formatDay(range.endMs - DAY_MS / 2),
++          })}
++        </span>
++        <button
++          type="button"
++          className={styles.iconButton}
++          aria-label={t('quota_pool.earlier')}
++          onClick={() => onWeekOffsetChange(weekOffset - 1)}
++        >
++          <IconChevronLeft size={16} />
++        </button>
++        <button
++          type="button"
++          className={styles.todayButton}
++          disabled={weekOffset === 0}
++          onClick={() => onWeekOffsetChange(0)}
++        >
++          {t('quota_pool.today')}
++        </button>
++        <button
++          type="button"
++          className={styles.iconButton}
++          aria-label={t('quota_pool.later')}
++          onClick={() => onWeekOffsetChange(weekOffset + 1)}
++        >
++          <IconChevronLeft size={16} style={{ transform: 'scaleX(-1)' }} />
++        </button>
++      </div>
 +    </div>
 +  );
 +}
@@ -14704,15 +15479,13 @@ index 00000000..249e74b3
 +}
 diff --git a/src/features/quota/pool/QuotaPoolSection.tsx b/src/features/quota/pool/QuotaPoolSection.tsx
 new file mode 100644
-index 00000000..8240b2b3
+index 00000000..35436a20
 --- /dev/null
 +++ b/src/features/quota/pool/QuotaPoolSection.tsx
-@@ -0,0 +1,611 @@
-+import { useEffect, useMemo, useRef, useState } from 'react';
+@@ -0,0 +1,551 @@
++import { useEffect, useMemo, useState } from 'react';
 +import type { ReactNode } from 'react';
 +import { useTranslation } from 'react-i18next';
-+import { IconChevronLeft } from '@/components/ui/icons';
-+import { Select } from '@/components/ui/Select';
 +import { getAuthFileIcon, getTypeLabel } from '@/features/authFiles/constants';
 +import { useNow } from '@/hooks/useNow';
 +import { quotaHistoryApi, type ServerQuotaHistory } from '@/services/api/quotaHistory';
@@ -14722,6 +15495,17 @@ index 00000000..8240b2b3
 +import type { QuotaFileEntry } from '../logic';
 +import type { QuotaTabId } from '../constants';
 +import type { QuotaCardState } from '../providers';
++import {
++  DEFAULT_POOL_LOOK,
++  readLayoutHint,
++  writeLayoutHint,
++  type PoolLook,
++  type PoolPlaceholder,
++} from '../layoutHint';
++import { poolBarRows } from './barRows';
++import { describeCodexResets } from './codexResetSummary';
++import { PoolToolbar, type PoolToolbarAccount } from './PoolToolbar';
++import { useCodexResets } from './useCodexResets';
 +import {
 +  CREDIT_HISTORY_STORAGE_KEY,
 +  appendSamples,
@@ -14757,14 +15541,7 @@ index 00000000..8240b2b3
 +import { glimmPaletteFor } from '@/components/ui/glimmPalettes';
 +import { PoolLoading, PoolReadFailed } from './PoolStates';
 +import stateStyles from './PoolStates.module.scss';
-+import {
-+  BURN_WINDOWS,
-+  FUTURE_USAGE,
-+  POOL_MODES,
-+  writePoolPrefs,
-+  type FutureUsage,
-+  type PoolPrefs,
-+} from './prefs';
++import { FUTURE_USAGE, writePoolPrefs, type PoolPrefs } from './prefs';
 +import styles from './QuotaPool.module.scss';
 +
 +const DAY_MS = 24 * 3_600_000;
@@ -14824,6 +15601,11 @@ index 00000000..8240b2b3
 +  /** Re-reads every account, for the failed state's button. */
 +  onRefresh?: () => void;
 +  refreshDisabled?: boolean;
++  /**
++   * Panels to draw before the credential list has arrived, from the last settled layout.
++   * They are the same panels the loaded section renders, so the page does not jump.
++   */
++  placeholder?: PoolPlaceholder[];
 +}
 +
 +export function QuotaPoolSection(props: QuotaPoolSectionProps) {
@@ -14836,6 +15618,7 @@ index 00000000..8240b2b3
 +    resolvedTheme,
 +    onRefresh,
 +    refreshDisabled,
++    placeholder,
 +  } = props;
 +  const { t, i18n } = useTranslation();
 +  const nowMs = useNow();
@@ -14847,8 +15630,8 @@ index 00000000..8240b2b3
 +  // Stays null on a stock server, which has no collector.
 +  const [serverHistory, setServerHistory] = useState<ServerQuotaHistory | null>(null);
 +  const [weekOffset, setWeekOffset] = useState(0);
-+  const [accountsOpen, setAccountsOpen] = useState(false);
-+  const accountsRef = useRef<HTMLDivElement>(null);
++  // What each panel looked like last time; read once so a panel keeps its size while it loads.
++  const [layoutHint] = useState(readLayoutHint);
 +
 +  const update = (patch: Partial<PoolPrefs>) => {
 +    const next = { ...prefs, ...patch };
@@ -14940,167 +15723,81 @@ index 00000000..8240b2b3
 +  );
 +  const routingOrder = routingStrategy === 'soonest-reset' ? 'soonest-reset' : 'fill-first';
 +
++  // The Codex notice is fetched here, not in the notice, so its presence is known up front
++  // and the panel can hold its space instead of growing when it arrives.
++  const wantsCodex = placeholder
++    ? placeholder.some((item) => item.provider === 'codex')
++    : rows.some((row) => row.provider === 'codex');
++  const codexResets = useCodexResets(wantsCodex);
++  const codexHasNotice = codexResets.resets
++    ? describeCodexResets(codexResets.resets, nowMs) !== null
++    : false;
++
++  // Remember how each settled panel looked, for the placeholders on the next load.
 +  useEffect(() => {
-+    if (!accountsOpen) return;
-+    const close = (event: PointerEvent) => {
-+      if (!accountsRef.current?.contains(event.target as Node)) setAccountsOpen(false);
-+    };
-+    const escape = (event: KeyboardEvent) => {
-+      if (event.key === 'Escape') setAccountsOpen(false);
-+    };
-+    document.addEventListener('pointerdown', close);
-+    document.addEventListener('keydown', escape);
-+    return () => {
-+      document.removeEventListener('pointerdown', close);
-+      document.removeEventListener('keydown', escape);
-+    };
-+  }, [accountsOpen]);
++    const looks: Partial<Record<PoolProvider, PoolLook>> = {};
++    POOL_PROVIDERS.forEach((provider) => {
++      const included = rows.filter(
++        (row) => row.provider === provider && !prefs.excluded.includes(row.key)
++      );
++      const accounts = included.flatMap((row) => (row.account ? [row.account] : []));
++      // The notice is part of the Codex panel's height, so wait until it is known.
++      const noticeKnown = provider !== 'codex' || codexResets.settled;
++      const notice = provider === 'codex' && codexHasNotice;
++      if (!noticeKnown) return;
++      if (provider === 'codex' && included.some((row) => row.credits)) {
++        looks.codex = { kind: 'credits', bars: 0, notice };
++      } else if (accounts.length > 0) {
++        looks[provider] = {
++          kind: 'plan',
++          bars: poolBarRows(accounts, nowMs).length,
++          notice,
++        };
++      }
++    });
++    if (Object.keys(looks).length > 0) writeLayoutHint({ pools: looks });
++  }, [rows, prefs.excluded, nowMs, codexHasNotice, codexResets.settled]);
 +
 +  const range = useMemo(() => viewRange(nowMs, weekOffset), [nowMs, weekOffset]);
 +  const locale = i18n.language;
-+  const providers = POOL_PROVIDERS.filter(
-+    (provider) =>
-+      (tab === 'all' || tab === provider) && rows.some((row) => row.provider === provider)
-+  );
-+  if (rows.length === 0 || providers.length === 0) return null;
++  const providers: readonly PoolProvider[] = placeholder
++    ? placeholder.map((item) => item.provider)
++    : POOL_PROVIDERS.filter(
++        (provider) =>
++          (tab === 'all' || tab === provider) && rows.some((row) => row.provider === provider)
++      );
++  if (providers.length === 0 || (!placeholder && rows.length === 0)) return null;
 +
 +  const formatDay = (ms: number) =>
 +    new Date(ms).toLocaleDateString(locale, { month: 'short', day: 'numeric' });
 +  const formatMoment = (ms: number) =>
 +    new Date(ms).toLocaleString(locale, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 +
-+  const toggleAccount = (key: string) => {
-+    const excluded = prefs.excluded.includes(key)
-+      ? prefs.excluded.filter((item) => item !== key)
-+      : [...prefs.excluded, key];
-+    update({ excluded });
-+  };
++  const accountItems: PoolToolbarAccount[] = rows.map((row) => ({
++    key: row.key,
++    name: row.name,
++    value: row.credits
++      ? t('quota_pool.account_credits', { credits: formatCredits(row.credits.credits, locale) })
++      : row.account
++        ? t('quota_pool.account_left', {
++            weekly: Math.round(row.account.leftPercent),
++            fiveHour:
++              row.account.fiveHourLeft === null ? '–' : `${Math.round(row.account.fiveHourLeft)}%`,
++          })
++        : t('quota_pool.account_unread'),
++  }));
 +
 +  return (
 +    <div className={styles.section}>
-+      <div className={styles.toolbar}>
-+        <div className={styles.segmented} role="group" aria-label={t('quota_pool.view_label')}>
-+          {POOL_MODES.map((mode) => (
-+            <button
-+              key={mode}
-+              type="button"
-+              className={prefs.mode === mode ? styles.segmentActive : styles.segment}
-+              aria-pressed={prefs.mode === mode}
-+              onClick={() => update({ mode })}
-+            >
-+              {t(`quota_pool.mode_${mode}`)}
-+            </button>
-+          ))}
-+        </div>
-+
-+        <div className={styles.controlGroup}>
-+          <span className={styles.controlLabel}>{t('quota_pool.burn_rate')}</span>
-+          <div className={styles.segmented} role="group" aria-label={t('quota_pool.burn_rate')}>
-+            {BURN_WINDOWS.map((hours) => (
-+              <button
-+                key={hours}
-+                type="button"
-+                className={prefs.burnHours === hours ? styles.segmentActive : styles.segment}
-+                aria-pressed={prefs.burnHours === hours}
-+                onClick={() => update({ burnHours: hours })}
-+              >
-+                {`${hours}h`}
-+              </button>
-+            ))}
-+          </div>
-+        </div>
-+
-+        <div className={styles.controlGroup}>
-+          <span className={styles.controlLabel}>{t('quota_pool.future_usage')}</span>
-+          <div className={styles.futureSelect}>
-+            <Select
-+              value={prefs.future}
-+              options={(Object.keys(FUTURE_USAGE) as FutureUsage[]).map((value) => ({
-+                value,
-+                label: t(`quota_pool.future_${value}`),
-+              }))}
-+              onChange={(value) => update({ future: value as FutureUsage })}
-+              ariaLabel={t('quota_pool.future_usage')}
-+              size="sm"
-+            />
-+          </div>
-+        </div>
-+
-+        <div className={styles.accounts} ref={accountsRef}>
-+          <button
-+            type="button"
-+            className={styles.ghostButton}
-+            aria-expanded={accountsOpen}
-+            onClick={() => setAccountsOpen((open) => !open)}
-+          >
-+            {t('quota_pool.accounts')}
-+          </button>
-+          {accountsOpen && (
-+            <div className={styles.accountsMenu}>
-+              {rows.map((row) => (
-+                <label key={row.key} className={styles.accountRow}>
-+                  <input
-+                    type="checkbox"
-+                    checked={!prefs.excluded.includes(row.key)}
-+                    onChange={() => toggleAccount(row.key)}
-+                  />
-+                  <span className={styles.accountName} data-sensitive title={row.name}>
-+                    {row.name}
-+                  </span>
-+                  <span className={styles.accountValue}>
-+                    {row.credits
-+                      ? t('quota_pool.account_credits', {
-+                          credits: formatCredits(row.credits.credits, locale),
-+                        })
-+                      : row.account
-+                        ? t('quota_pool.account_left', {
-+                            weekly: Math.round(row.account.leftPercent),
-+                            fiveHour:
-+                              row.account.fiveHourLeft === null
-+                                ? '–'
-+                                : `${Math.round(row.account.fiveHourLeft)}%`,
-+                          })
-+                        : t('quota_pool.account_unread')}
-+                  </span>
-+                </label>
-+              ))}
-+            </div>
-+          )}
-+        </div>
-+
-+        <div className={styles.dateNav}>
-+          <span className={styles.controlLabel}>
-+            {t('quota_pool.range', {
-+              start: formatDay(range.startMs),
-+              end: formatDay(range.endMs - DAY_MS / 2),
-+            })}
-+          </span>
-+          <button
-+            type="button"
-+            className={styles.iconButton}
-+            aria-label={t('quota_pool.earlier')}
-+            onClick={() => setWeekOffset((offset) => offset - 1)}
-+          >
-+            <IconChevronLeft size={16} />
-+          </button>
-+          <button
-+            type="button"
-+            className={styles.todayButton}
-+            disabled={weekOffset === 0}
-+            onClick={() => setWeekOffset(0)}
-+          >
-+            {t('quota_pool.today')}
-+          </button>
-+          <button
-+            type="button"
-+            className={styles.iconButton}
-+            aria-label={t('quota_pool.later')}
-+            onClick={() => setWeekOffset((offset) => offset + 1)}
-+          >
-+            <IconChevronLeft size={16} style={{ transform: 'scaleX(-1)' }} />
-+          </button>
-+        </div>
-+      </div>
++      <PoolToolbar
++        prefs={prefs}
++        onUpdate={update}
++        accounts={accountItems}
++        range={range}
++        weekOffset={weekOffset}
++        onWeekOffsetChange={setWeekOffset}
++        locale={locale}
++      />
 +
 +      {providers.map((provider) => {
 +        const own = rows.filter((row) => row.provider === provider);
@@ -15112,8 +15809,14 @@ index 00000000..8240b2b3
 +          accounts.length === 0 &&
 +          included.length > 0 &&
 +          included.every((row) => row.status === 'error');
-+        const waiting = accounts.length === 0 && included.length > 0 && !failed;
++        // Before the credential list arrives there are no rows at all: wait on the placeholder.
++        const pending = placeholder?.find((item) => item.provider === provider);
++        const waiting =
++          pending !== undefined || (accounts.length === 0 && included.length > 0 && !failed);
 +        const failMessage = included.find((row) => row.error)?.error;
++        const accountCount = pending?.accounts ?? included.length;
++        const look = layoutHint.pools[provider] ?? DEFAULT_POOL_LOOK;
++        const noticePending = !codexResets.settled && look.notice;
 +
 +        const left = poolPercent(accounts);
 +        const capacity = accounts.length * 100;
@@ -15157,6 +15860,8 @@ index 00000000..8240b2b3
 +              nowMs={nowMs}
 +              locale={locale}
 +              fromCollector={serverHistory !== null}
++              resets={codexResets.resets}
++              noticePending={noticePending}
 +            />
 +          );
 +        }
@@ -15167,15 +15872,18 @@ index 00000000..8240b2b3
 +              <img src={icon} alt="" />
 +              <h2>{label}</h2>
 +              <span className={styles.muted}>
-+                {t('quota_pool.account_count', { count: included.length })}
++                {t('quota_pool.account_count', { count: accountCount })}
 +                {unread > 0 && `, ${t('quota_pool.unread_count', { count: unread })}`}
 +              </span>
 +            </header>
 +
 +            {waiting ? (
-+              <PoolLoading provider={provider} />
++              <PoolLoading provider={provider} look={look} segments={accountCount} />
 +            ) : failed ? (
 +              <PoolReadFailed
++                provider={provider}
++                look={look}
++                segments={accountCount}
 +                message={failMessage}
 +                onRefresh={onRefresh}
 +                disabled={refreshDisabled}
@@ -15266,7 +15974,14 @@ index 00000000..8240b2b3
 +
 +                  <PoolBars accounts={accounts} nowMs={nowMs} />
 +
-+                  {provider === 'codex' && <CodexResetNotice nowMs={nowMs} locale={locale} />}
++                  {provider === 'codex' && (
++                    <CodexResetNotice
++                      resets={codexResets.resets}
++                      pending={noticePending}
++                      nowMs={nowMs}
++                      locale={locale}
++                    />
++                  )}
 +
 +                  <PoolChart
 +                    provider={provider}
@@ -16086,6 +16801,51 @@ index 00000000..76ad0583
 +    // Storage is blocked. Preferences simply last until reload.
 +  }
 +};
+diff --git a/src/features/quota/pool/useCodexResets.ts b/src/features/quota/pool/useCodexResets.ts
+new file mode 100644
+index 00000000..ea056dff
+--- /dev/null
++++ b/src/features/quota/pool/useCodexResets.ts
+@@ -0,0 +1,39 @@
++import { useEffect, useState } from 'react';
++import { codexResetsApi, type CodexResets } from '@/services/api/codexResets';
++
++const REFRESH_MS = 10 * 60_000;
++
++export interface CodexResetsState {
++  resets: CodexResets | null;
++  /** The first fetch has finished, whether or not it found anything. */
++  settled: boolean;
++}
++
++/** OpenAI's Codex limit resets, read once and then every ten minutes. Idle unless `enabled`. */
++export function useCodexResets(enabled: boolean): CodexResetsState {
++  const [state, setState] = useState<CodexResetsState>({ resets: null, settled: false });
++  useEffect(() => {
++    if (!enabled) return;
++    let cancelled = false;
++    const load = () => {
++      if (document.hidden) return;
++      codexResetsApi
++        .get()
++        .then((next) => {
++          if (!cancelled) setState({ resets: next, settled: true });
++        })
++        .catch(() => {
++          if (!cancelled) setState((current) => ({ ...current, settled: true }));
++        });
++    };
++    load();
++    const timer = window.setInterval(load, REFRESH_MS);
++    document.addEventListener('visibilitychange', load);
++    return () => {
++      cancelled = true;
++      window.clearInterval(timer);
++      document.removeEventListener('visibilitychange', load);
++    };
++  }, [enabled]);
++  return state;
++}
 diff --git a/src/features/quota/pool/useQuotaPoolAutoRefresh.ts b/src/features/quota/pool/useQuotaPoolAutoRefresh.ts
 new file mode 100644
 index 00000000..9df6725a
@@ -36816,6 +37576,126 @@ index 140c91ac..51f02319 100644
    ])(
      'renders account credits independently of manual resets in %s',
      async (language, label, unlimited) => {
+diff --git a/tests/quotaLayoutHint.test.ts b/tests/quotaLayoutHint.test.ts
+new file mode 100644
+index 00000000..7bf5169e
+--- /dev/null
++++ b/tests/quotaLayoutHint.test.ts
+@@ -0,0 +1,114 @@
++import { describe, expect, test } from 'bun:test';
++import {
++  DEFAULT_LAYOUT_HINT,
++  DEFAULT_POOL_LOOK,
++  mergeLayoutHint,
++  parseLayoutHint,
++  skeletonLayout,
++  type QuotaLayoutHint,
++} from '@/features/quota/layoutHint';
++
++const hint: QuotaLayoutHint = {
++  counts: { claude: 3, codex: 2, kimi: 4 },
++  pools: {
++    claude: { kind: 'plan', bars: 2, notice: false },
++    codex: { kind: 'credits', bars: 0, notice: true },
++  },
++};
++
++describe('parseLayoutHint', () => {
++  test('falls back to the default for nothing, junk and the wrong shape', () => {
++    expect(parseLayoutHint(null)).toBe(DEFAULT_LAYOUT_HINT);
++    expect(parseLayoutHint('not json')).toBe(DEFAULT_LAYOUT_HINT);
++    expect(parseLayoutHint('[]')).toBe(DEFAULT_LAYOUT_HINT);
++    expect(parseLayoutHint('{"counts": 4}')).toBe(DEFAULT_LAYOUT_HINT);
++  });
++
++  test('round-trips a valid hint', () => {
++    expect(parseLayoutHint(JSON.stringify(hint))).toEqual(hint);
++  });
++
++  test('drops counts and pool looks that are not sane', () => {
++    const parsed = parseLayoutHint(
++      JSON.stringify({
++        counts: { claude: -1, codex: 2.5, kimi: 999999, xai: 'two', meta: 3 },
++        pools: {
++          claude: { kind: 'plan', bars: 99, notice: false },
++          codex: { kind: 'sideways', bars: 1, notice: false },
++        },
++      })
++    );
++    expect(parsed.counts).toEqual({ meta: 3 });
++    expect(parsed.pools).toEqual({});
++  });
++
++  test('a credits look never carries bars', () => {
++    const parsed = parseLayoutHint(
++      JSON.stringify({
++        counts: { codex: 1 },
++        pools: { codex: { kind: 'credits', bars: 2, notice: true } },
++      })
++    );
++    expect(parsed.pools.codex).toEqual({ kind: 'credits', bars: 0, notice: true });
++  });
++});
++
++describe('mergeLayoutHint', () => {
++  test('replaces counts and only the patched pool looks', () => {
++    const merged = mergeLayoutHint(hint, {
++      counts: { claude: 1 },
++      pools: { claude: { kind: 'plan', bars: 1, notice: false } },
++    });
++    expect(merged.counts).toEqual({ claude: 1 });
++    expect(merged.pools.claude?.bars).toBe(1);
++    expect(merged.pools.codex).toEqual(hint.pools.codex);
++  });
++
++  test('keeps the counts when only pools change', () => {
++    const merged = mergeLayoutHint(hint, { pools: { codex: DEFAULT_POOL_LOOK } });
++    expect(merged.counts).toBe(hint.counts);
++    expect(merged.pools.codex).toEqual(DEFAULT_POOL_LOOK);
++  });
++});
++
++describe('skeletonLayout', () => {
++  test('the all tab draws every remembered panel, ledger and card', () => {
++    const layout = skeletonLayout(hint, 'all');
++    expect(layout.pools.map((pool) => pool.provider)).toEqual(['claude', 'codex']);
++    expect(layout.pools[1]).toEqual({
++      provider: 'codex',
++      look: hint.pools.codex,
++      accounts: 2,
++    });
++    expect(layout.ledger).toEqual({ claude: 3, codex: 2 });
++    expect(layout.cards).toEqual(['kimi', 'kimi', 'kimi', 'kimi']);
++  });
++
++  test('a provider tab only draws that provider', () => {
++    const codex = skeletonLayout(hint, 'codex');
++    expect(codex.pools.map((pool) => pool.provider)).toEqual(['codex']);
++    expect(codex.ledger).toEqual({ codex: 2 });
++    expect(codex.cards).toEqual([]);
++
++    const kimi = skeletonLayout(hint, 'kimi');
++    expect(kimi.pools).toEqual([]);
++    expect(kimi.ledger).toEqual({});
++    expect(kimi.cards).toHaveLength(4);
++  });
++
++  test('a provider with no credentials gets no panel or rows', () => {
++    const layout = skeletonLayout({ counts: { claude: 1 }, pools: {} }, 'all');
++    expect(layout.pools.map((pool) => pool.provider)).toEqual(['claude']);
++    expect(layout.ledger).toEqual({ claude: 1 });
++  });
++
++  test('a panel with no remembered look uses the default plan look', () => {
++    const layout = skeletonLayout({ counts: { claude: 1 }, pools: {} }, 'all');
++    expect(layout.pools[0]?.look).toEqual(DEFAULT_POOL_LOOK);
++  });
++
++  test('cards stop at one page', () => {
++    const layout = skeletonLayout({ counts: { kimi: 150 }, pools: {} }, 'all');
++    expect(layout.cards).toHaveLength(20);
++  });
++});
 diff --git a/tests/quotaLedgerModel.test.ts b/tests/quotaLedgerModel.test.ts
 new file mode 100644
 index 00000000..e7c002bd

@@ -9,7 +9,12 @@ subscription.
 
 ## Quick start: let your agent do it
 
-Clone this repo, open your coding agent in it, and say:
+```bash
+git clone https://github.com/squidllee/cliproxy.git
+cd cliproxy
+```
+
+Open your coding agent in that folder and say:
 
 > Follow AGENTS.md to set up CLIProxyAPI for me.
 
