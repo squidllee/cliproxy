@@ -69,11 +69,16 @@ the panel remotely. Never expose port 8317 directly to the internet.
 
 ## Maintainer notes
 
-`maintainer/export.ps1` regenerates `fork/*.patch`, `fork/UPSTREAM`, and
-`fork/CHANGES.md` from local fork checkouts. It then runs
-`maintainer/scan-secrets.ps1`, which fails if a publishable file contains
-keys, tokens, account emails, or home-directory paths. Run the scan before
-every push.
+After committing changes in the server or panel fork (or rebasing them onto a
+new upstream tag), run `maintainer\publish.ps1` (add `-DryRun` to preview). It:
+
+1. regenerates `fork/*.patch`, `fork/UPSTREAM`, and `fork/CHANGES.md` from the
+   fork checkouts (`maintainer/export.ps1`);
+2. lists settings in your live `config.yaml` that differ from the template, so
+   you can copy over the ones that should be public;
+3. runs `maintainer/scan-secrets.ps1`, which fails on keys, tokens, account
+   emails, home-directory paths, or a personal email in commit history;
+4. commits with your GitHub noreply identity and pushes.
 
 CLIProxyAPI and the Management Center are MIT-licensed by their authors; the
 patches here are modifications of that code.
