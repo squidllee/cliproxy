@@ -51,5 +51,13 @@ foreach ($rel in $files) {
     if ($text.Contains($lit)) { Write-Host "${rel}: contains a value from your live setup"; $found++ }
   }
 }
+Push-Location $root
+try { $commitEmails = git log --format='%ae%n%ce' 2>$null | Sort-Object -Unique } finally { Pop-Location }
+foreach ($email in $commitEmails) {
+  if ($email -match $patterns['personal email'] -or $literals -contains $email) {
+    Write-Host "commit history: author/committer email $email would be published (use your GitHub noreply address)"
+    $found++
+  }
+}
 if ($found) { Write-Error "$found finding(s). Do not publish until they are removed." }
 Write-Host "Secret scan clean ($($files.Count) files, $($literals.Count) live values checked)."
