@@ -1,0 +1,2732 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 00000000..6313b56c
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1 @@
++* text=auto eol=lf
+diff --git a/config.example.yaml b/config.example.yaml
+index 98a4c2c4..1fd6a329 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -180,7 +180,7 @@ access:
+ 
+ # Routing strategy for selecting credentials when multiple match.
+ routing:
+-  strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
++  strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first, soonest-reset
+   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
+   # Non-positive weights exclude the credential while this strategy is active.
+   # Sticky requests (including inherited and LCP bindings) also consume weighted credits
+diff --git a/internal/api/handlers/management/api_tools.go b/internal/api/handlers/management/api_tools.go
+index 053de660..41a55d5a 100644
+--- a/internal/api/handlers/management/api_tools.go
++++ b/internal/api/handlers/management/api_tools.go
+@@ -136,6 +136,14 @@ func (h *Handler) APICall(c *gin.Context) {
+ 	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
+ 	auth := h.authByIndex(authIndex)
+ 
++	var usageKey string
++	if auth != nil {
++		usageKey = usageCacheKey(auth.ID, method, urlStr)
++	}
++	if usageKey != "" && serveFreshUsage(c, usageKey) {
++		return
++	}
++
+ 	reqHeaders := body.Header
+ 	if reqHeaders == nil {
+ 		reqHeaders = map[string]string{}
+@@ -233,6 +241,10 @@ func (h *Handler) APICall(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if usageKey != "" && finishUsage(c, usageKey, resp, respBody) {
++		return
++	}
++
+ 	c.JSON(http.StatusOK, apiCallResponse{
+ 		StatusCode: resp.StatusCode,
+ 		Header:     resp.Header,
+diff --git a/internal/api/handlers/management/config_basic.go b/internal/api/handlers/management/config_basic.go
+index e1f90884..89ddca55 100644
+--- a/internal/api/handlers/management/config_basic.go
++++ b/internal/api/handlers/management/config_basic.go
+@@ -327,6 +327,8 @@ func normalizeRoutingStrategy(strategy string) (string, bool) {
+ 		return "weighted-round-robin", true
+ 	case "fill-first", "fillfirst", "ff":
+ 		return "fill-first", true
++	case "soonest-reset", "soonestreset", "sr":
++		return "soonest-reset", true
+ 	default:
+ 		return "", false
+ 	}
+diff --git a/internal/api/handlers/management/fork_codex_resets.go b/internal/api/handlers/management/fork_codex_resets.go
+new file mode 100644
+index 00000000..c4cb4a8c
+--- /dev/null
++++ b/internal/api/handlers/management/fork_codex_resets.go
+@@ -0,0 +1,131 @@
++package management
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"sync"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	codexResetsURL  = "https://codex-resets.com/api/v1/status"
++	codexResetsSite = "https://codex-resets.com"
++	// codexResetsFresh is how long one fetch answers every panel load.
++	codexResetsFresh = 10 * time.Minute
++	// codexResetsRetry is the pause after a failed fetch, so a down site is not hit on every load.
++	codexResetsRetry = time.Minute
++	// codexResetsMaxAge is how long the last good answer may stand in while the site is down.
++	codexResetsMaxAge = 24 * time.Hour
++	// A short public read, not a proxied stream, so it is an exception to the no-timeout rule,
++	// like the management APICall and the quota collector.
++	codexResetsTimeout  = 15 * time.Second
++	codexResetsMaxBytes = 1 << 20
++)
++
++// codexResetsCache fetches codex-resets.com, a free keyless API that tracks OpenAI's global Codex
++// limit resets. Holding the lock while fetching makes simultaneous panel loads share one request.
++type codexResetsCache struct {
++	mu        sync.Mutex
++	url       string
++	now       func() time.Time
++	client    *http.Client
++	data      json.RawMessage
++	fetchedAt time.Time
++	failedAt  time.Time
++}
++
++func newCodexResetsCache(url string) *codexResetsCache {
++	return &codexResetsCache{url: url, now: time.Now, client: &http.Client{}}
++}
++
++var sharedCodexResets = newCodexResetsCache(codexResetsURL)
++
++// get returns the current status. stale is true when the site could not be reached and an older
++// answer is returned instead.
++func (c *codexResetsCache) get(ctx context.Context) (data json.RawMessage, fetchedAt time.Time, stale bool, err error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	now := c.now()
++	if c.data != nil && now.Sub(c.fetchedAt) < codexResetsFresh {
++		return c.data, c.fetchedAt, false, nil
++	}
++	if !c.failedAt.IsZero() && now.Sub(c.failedAt) < codexResetsRetry {
++		return c.fallback(now, errors.New("codex-resets.com is unreachable"))
++	}
++	fresh, err := c.fetch(ctx)
++	if err != nil {
++		c.failedAt = now
++		log.Debugf("codex resets fetch failed: %v", err)
++		return c.fallback(now, err)
++	}
++	c.data, c.fetchedAt, c.failedAt = fresh, now, time.Time{}
++	return c.data, c.fetchedAt, false, nil
++}
++
++func (c *codexResetsCache) fallback(now time.Time, cause error) (json.RawMessage, time.Time, bool, error) {
++	if c.data != nil && now.Sub(c.fetchedAt) < codexResetsMaxAge {
++		return c.data, c.fetchedAt, true, nil
++	}
++	return nil, time.Time{}, false, cause
++}
++
++func (c *codexResetsCache) fetch(ctx context.Context) (json.RawMessage, error) {
++	ctx, cancel := context.WithTimeout(ctx, codexResetsTimeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Accept", "application/json")
++	req.Header.Set("User-Agent", "cliproxy-local")
++	resp, err := c.client.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer func() {
++		if errClose := resp.Body.Close(); errClose != nil {
++			log.Debugf("codex resets response close failed: %v", errClose)
++		}
++	}()
++	if resp.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("status %d", resp.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, codexResetsMaxBytes))
++	if err != nil {
++		return nil, err
++	}
++	var envelope struct {
++		Data json.RawMessage `json:"data"`
++	}
++	if err := json.Unmarshal(body, &envelope); err != nil {
++		return nil, err
++	}
++	var probe map[string]json.RawMessage
++	if err := json.Unmarshal(envelope.Data, &probe); err != nil || probe == nil {
++		return nil, errors.New("response has no data object")
++	}
++	return envelope.Data, nil
++}
++
++// GetCodexResets returns OpenAI's announced Codex limit resets for the panel. The panel must
++// credit the source, which the site asks of everyone who shows its data.
++func (h *Handler) GetCodexResets(c *gin.Context) {
++	data, fetchedAt, stale, err := sharedCodexResets.get(c.Request.Context())
++	if err != nil {
++		c.JSON(http.StatusBadGateway, gin.H{"error": "codex reset data unavailable"})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{
++		"status":     data,
++		"fetched_at": fetchedAt,
++		"stale":      stale,
++		"source":     gin.H{"name": "Codex Resets", "url": codexResetsSite},
++	})
++}
+diff --git a/internal/api/handlers/management/fork_codex_resets_test.go b/internal/api/handlers/management/fork_codex_resets_test.go
+new file mode 100644
+index 00000000..e5be60bf
+--- /dev/null
++++ b/internal/api/handlers/management/fork_codex_resets_test.go
+@@ -0,0 +1,93 @@
++package management
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++const codexResetsSample = `{"data":{"latest_reset":{"id":"1","reset_type":"banked"},"scheduled_reset":null,"active_watch":null,"stats":{"total":71}},"meta":{"api_version":"v1"}}`
++
++func codexResetsFixture(t *testing.T, handler http.HandlerFunc) (*codexResetsCache, func(time.Duration)) {
++	t.Helper()
++	server := httptest.NewServer(handler)
++	t.Cleanup(server.Close)
++	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
++	cache := newCodexResetsCache(server.URL)
++	cache.now = func() time.Time { return now }
++	return cache, func(d time.Duration) { now = now.Add(d) }
++}
++
++func TestCodexResetsCachesForTenMinutes(t *testing.T) {
++	var hits atomic.Int32
++	cache, advance := codexResetsFixture(t, func(w http.ResponseWriter, _ *http.Request) {
++		hits.Add(1)
++		_, _ = w.Write([]byte(codexResetsSample))
++	})
++
++	data, _, stale, err := cache.get(context.Background())
++	if err != nil || stale || !strings.Contains(string(data), `"banked"`) {
++		t.Fatalf("first get = %s, stale=%v, err=%v", data, stale, err)
++	}
++	if strings.Contains(string(data), "meta") {
++		t.Fatalf("only the data object should be kept, got %s", data)
++	}
++	advance(codexResetsFresh - time.Second)
++	if _, _, _, err := cache.get(context.Background()); err != nil || hits.Load() != 1 {
++		t.Fatalf("hits = %d, err = %v, want 1 inside the fresh window", hits.Load(), err)
++	}
++	advance(2 * time.Second)
++	if _, _, _, err := cache.get(context.Background()); err != nil || hits.Load() != 2 {
++		t.Fatalf("hits = %d, err = %v, want a refetch after ten minutes", hits.Load(), err)
++	}
++}
++
++func TestCodexResetsServesLastGoodAnswerWhileSiteIsDown(t *testing.T) {
++	var down atomic.Bool
++	var hits atomic.Int32
++	cache, advance := codexResetsFixture(t, func(w http.ResponseWriter, _ *http.Request) {
++		hits.Add(1)
++		if down.Load() {
++			w.WriteHeader(http.StatusBadGateway)
++			return
++		}
++		_, _ = w.Write([]byte(codexResetsSample))
++	})
++
++	if _, _, _, err := cache.get(context.Background()); err != nil {
++		t.Fatalf("first get: %v", err)
++	}
++	down.Store(true)
++	advance(codexResetsFresh + time.Second)
++
++	data, _, stale, err := cache.get(context.Background())
++	if err != nil || !stale || !strings.Contains(string(data), `"banked"`) {
++		t.Fatalf("get while down = %s, stale=%v, err=%v, want the last good answer marked stale", data, stale, err)
++	}
++	before := hits.Load()
++	if _, _, _, err := cache.get(context.Background()); err != nil || hits.Load() != before {
++		t.Fatalf("a failed fetch was retried immediately (hits %d -> %d)", before, hits.Load())
++	}
++
++	advance(codexResetsMaxAge)
++	if _, _, _, err := cache.get(context.Background()); err == nil {
++		t.Fatal("an answer older than a day was still served")
++	}
++}
++
++func TestCodexResetsRejectsMalformedResponses(t *testing.T) {
++	for name, body := range map[string]string{
++		"not json":     `<html>`,
++		"no data":      `{"meta":{}}`,
++		"data not obj": `{"data":"x"}`,
++	} {
++		cache, _ := codexResetsFixture(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
++		if _, _, _, err := cache.get(context.Background()); err == nil {
++			t.Errorf("%s: malformed response accepted", name)
++		}
++	}
++}
+diff --git a/internal/api/handlers/management/fork_usage_cache.go b/internal/api/handlers/management/fork_usage_cache.go
+new file mode 100644
+index 00000000..35cb52b9
+--- /dev/null
++++ b/internal/api/handlers/management/fork_usage_cache.go
+@@ -0,0 +1,59 @@
++package management
++
++import (
++	"maps"
++	"net/http"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagecache"
++)
++
++// usageCacheHeader tells the caller whether the plan-usage answer came from the cache.
++const usageCacheHeader = "X-Cliproxy-Usage-Cache"
++
++// usageCacheKey returns the cache key for a plan-usage read made for a known account, or "" when
++// the request is not cacheable.
++func usageCacheKey(authID, method, rawURL string) string {
++	if authID == "" || !usagecache.IsUsageRequest(method, rawURL) {
++		return ""
++	}
++	return usagecache.Key(authID, rawURL)
++}
++
++// serveFreshUsage answers from a recent good read. It reports whether it answered.
++func serveFreshUsage(c *gin.Context, key string) bool {
++	entry, ok := usagecache.Shared.Fresh(key)
++	if !ok {
++		return false
++	}
++	writeCachedUsage(c, entry, "hit")
++	return true
++}
++
++// finishUsage keeps a good upstream read for later and, when the provider rate-limits the read,
++// answers with the last good one instead. It reports whether it answered.
++func finishUsage(c *gin.Context, key string, resp *http.Response, body []byte) bool {
++	switch resp.StatusCode {
++	case http.StatusOK:
++		usagecache.Shared.Store(key, resp.Header.Clone(), string(body))
++	case http.StatusTooManyRequests:
++		if entry, ok := usagecache.Shared.Stale(key); ok {
++			writeCachedUsage(c, entry, "stale")
++			return true
++		}
++	}
++	return false
++}
++
++func writeCachedUsage(c *gin.Context, entry usagecache.Entry, state string) {
++	header := maps.Clone(entry.Header)
++	if header == nil {
++		header = map[string][]string{}
++	}
++	header[usageCacheHeader] = []string{state}
++	c.JSON(http.StatusOK, apiCallResponse{
++		StatusCode: http.StatusOK,
++		Header:     header,
++		Body:       entry.Body,
++	})
++}
+diff --git a/internal/api/handlers/management/fork_usage_cache_test.go b/internal/api/handlers/management/fork_usage_cache_test.go
+new file mode 100644
+index 00000000..8989b0fc
+--- /dev/null
++++ b/internal/api/handlers/management/fork_usage_cache_test.go
+@@ -0,0 +1,140 @@
++package management
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagecache"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++// usageCallFixture serves a fake usage endpoint whose status the test controls and returns a
++// function that makes one api-call for the registered account.
++func usageCallFixture(t *testing.T, upstream http.HandlerFunc) (call func() apiCallResponse, advance func(time.Duration)) {
++	t.Helper()
++	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
++	previous := usagecache.Shared
++	usagecache.Shared = usagecache.NewWithClock(func() time.Time { return now })
++	t.Cleanup(func() { usagecache.Shared = previous })
++
++	server := httptest.NewServer(upstream)
++	t.Cleanup(server.Close)
++
++	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
++	account := &coreauth.Auth{ID: "usage-cache-account.json", Provider: "devin", Attributes: map[string]string{"api_key": "token"}}
++	if _, err := manager.Register(context.Background(), account); err != nil {
++		t.Fatalf("register: %v", err)
++	}
++	authIndex := account.EnsureIndex()
++
++	h := &Handler{cfg: &config.Config{}, authManager: manager}
++	router := gin.New()
++	router.POST("/", h.APICall)
++
++	call = func() apiCallResponse {
++		payload, _ := json.Marshal(map[string]any{"method": "GET", "url": server.URL + "/api/oauth/usage", "auth_index": authIndex})
++		recorder := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(payload)))
++		req.Header.Set("Content-Type", "application/json")
++		router.ServeHTTP(recorder, req)
++		if recorder.Code != http.StatusOK {
++			t.Fatalf("api-call status = %d; body = %s", recorder.Code, recorder.Body.String())
++		}
++		var response apiCallResponse
++		if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
++			t.Fatalf("decode: %v", err)
++		}
++		return response
++	}
++	return call, func(d time.Duration) { now = now.Add(d) }
++}
++
++func TestAPICallServesRepeatedUsageReadsFromCache(t *testing.T) {
++	var hits atomic.Int32
++	call, advance := usageCallFixture(t, func(w http.ResponseWriter, _ *http.Request) {
++		hits.Add(1)
++		_, _ = w.Write([]byte(`{"five_hour":{"utilization":10}}`))
++	})
++
++	first := call()
++	second := call()
++	if hits.Load() != 1 {
++		t.Fatalf("upstream hits = %d, want 1 for two reads inside the fresh window", hits.Load())
++	}
++	if second.Body != first.Body || second.StatusCode != http.StatusOK {
++		t.Fatalf("cached read = %d %q, want 200 %q", second.StatusCode, second.Body, first.Body)
++	}
++	if got := second.Header[usageCacheHeader]; len(got) != 1 || got[0] != "hit" {
++		t.Fatalf("cache header = %v, want [hit]", got)
++	}
++
++	advance(usagecache.FreshFor + time.Second)
++	call()
++	if hits.Load() != 2 {
++		t.Fatalf("upstream hits = %d, want 2 once the fresh window passed", hits.Load())
++	}
++}
++
++func TestAPICallAnswersRateLimitedUsageWithLastGoodRead(t *testing.T) {
++	var limited atomic.Bool
++	call, advance := usageCallFixture(t, func(w http.ResponseWriter, _ *http.Request) {
++		if limited.Load() {
++			w.WriteHeader(http.StatusTooManyRequests)
++			_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
++			return
++		}
++		_, _ = w.Write([]byte(`{"five_hour":{"utilization":42}}`))
++	})
++
++	good := call()
++	limited.Store(true)
++
++	advance(usagecache.FreshFor + time.Minute)
++	stale := call()
++	if stale.StatusCode != http.StatusOK || stale.Body != good.Body {
++		t.Fatalf("rate-limited read = %d %q, want the last good 200 %q", stale.StatusCode, stale.Body, good.Body)
++	}
++	if got := stale.Header[usageCacheHeader]; len(got) != 1 || got[0] != "stale" {
++		t.Fatalf("cache header = %v, want [stale]", got)
++	}
++
++	advance(usagecache.StaleFor)
++	expired := call()
++	if expired.StatusCode != http.StatusTooManyRequests {
++		t.Fatalf("read past the stale window = %d, want the real 429", expired.StatusCode)
++	}
++}
++
++func TestAPICallDoesNotCacheOtherRequests(t *testing.T) {
++	var hits atomic.Int32
++	now := time.Now()
++	previous := usagecache.Shared
++	usagecache.Shared = usagecache.NewWithClock(func() time.Time { return now })
++	t.Cleanup(func() { usagecache.Shared = previous })
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		hits.Add(1)
++		_, _ = w.Write([]byte("ok"))
++	}))
++	defer server.Close()
++
++	h := &Handler{cfg: &config.Config{}}
++	router := gin.New()
++	router.POST("/", h.APICall)
++	for range 2 {
++		recorder := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"method":"GET","url":"`+server.URL+`/v1/ping"}`))
++		req.Header.Set("Content-Type", "application/json")
++		router.ServeHTTP(recorder, req)
++	}
++	if hits.Load() != 2 {
++		t.Fatalf("upstream hits = %d, want 2: only usage reads are cached", hits.Load())
++	}
++}
+diff --git a/internal/api/handlers/management/quota_history.go b/internal/api/handlers/management/quota_history.go
+new file mode 100644
+index 00000000..dea494bd
+--- /dev/null
++++ b/internal/api/handlers/management/quota_history.go
+@@ -0,0 +1,27 @@
++package management
++
++import (
++	"net/http"
++	"strings"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/quotawatch"
++)
++
++// GetQuotaHistory returns the weekly limit and credit history recorded by the background collector.
++func (h *Handler) GetQuotaHistory(c *gin.Context) {
++	if strings.TrimSpace(h.configFilePath) == "" {
++		c.JSON(http.StatusNotFound, gin.H{"error": "quota history unavailable"})
++		return
++	}
++	history, err := quotawatch.ReadHistory(quotawatch.HistoryPath(h.configFilePath))
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read quota history"})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{
++		"history":          history.Weekly,
++		"credits":          history.Credits,
++		"interval_seconds": int(quotawatch.Interval.Seconds()),
++	})
++}
+diff --git a/internal/api/server_management_v8.go b/internal/api/server_management_v8.go
+index 47816c98..d4521175 100644
+--- a/internal/api/server_management_v8.go
++++ b/internal/api/server_management_v8.go
+@@ -35,6 +35,8 @@ func (s *Server) registerManagementV8Routes() {
+ 	v8.POST("/routing/model-definitions/refresh", s.mgmt.RefreshModelDefinitions)
+ 	v8.POST("/models/refresh", s.mgmt.RefreshModelDefinitions)
+ 
++	v8.GET("/observability/quota-history", s.mgmt.GetQuotaHistory)
++	v8.GET("/observability/codex-resets", s.mgmt.GetCodexResets)
+ 	v8.GET("/observability/logs", s.mgmt.GetLogs)
+ 	v8.DELETE("/observability/logs", s.mgmt.DeleteLogs)
+ 	v8.GET("/observability/logs/errors", s.mgmt.GetRequestErrorLogs)
+diff --git a/internal/config/config_types.go b/internal/config/config_types.go
+index 77e37e73..e61efc4f 100644
+--- a/internal/config/config_types.go
++++ b/internal/config/config_types.go
+@@ -576,7 +576,7 @@ type QuotaExceeded struct {
+ // RoutingConfig configures how credentials are selected for requests.
+ type RoutingConfig struct {
+ 	// Strategy selects the credential selection strategy.
+-	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first".
++	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first", "soonest-reset".
+ 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
+ 
+ 	// SessionAffinity enables universal session-sticky routing for all clients.
+diff --git a/internal/quotawatch/history.go b/internal/quotawatch/history.go
+new file mode 100644
+index 00000000..1f39c270
+--- /dev/null
++++ b/internal/quotawatch/history.go
+@@ -0,0 +1,146 @@
++package quotawatch
++
++import (
++	"bufio"
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++)
++
++// Retention matches what the panel keeps in browser storage.
++const historyRetention = 90 * 24 * time.Hour
++
++// historyFileLock serializes the collector and the management endpoint within this process.
++var historyFileLock sync.Mutex
++
++// sample is one line of the history file. It never holds a token.
++type sample struct {
++	AtMs       int64    `json:"t"`
++	Key        string   `json:"key"`
++	Provider   string   `json:"provider"`
++	WeeklyLeft *float64 `json:"weekly_left,omitempty"`
++	FiveLeft   *float64 `json:"five_hour_left,omitempty"`
++	Credits    *float64 `json:"credits,omitempty"`
++}
++
++// History is each account's recorded series as [unix ms, value] pairs, oldest first.
++type History struct {
++	// Weekly is the weekly percentage left.
++	Weekly map[string][][2]float64
++	// Credits is the Codex credit balance.
++	Credits map[string][][2]float64
++}
++
++// HistoryPath returns the history file for a config file. It stays out of the auth directory,
++// which the server scans for credentials.
++func HistoryPath(configPath string) string {
++	return filepath.Join(filepath.Dir(configPath), "data", "quota-history.jsonl")
++}
++
++func appendSamples(path string, samples []sample) error {
++	if len(samples) == 0 {
++		return nil
++	}
++	var buffer bytes.Buffer
++	for _, item := range samples {
++		line, err := json.Marshal(item)
++		if err != nil {
++			return err
++		}
++		buffer.Write(line)
++		buffer.WriteByte('\n')
++	}
++
++	historyFileLock.Lock()
++	defer historyFileLock.Unlock()
++	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
++		return err
++	}
++	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
++	if err != nil {
++		return err
++	}
++	_, errWrite := file.Write(buffer.Bytes())
++	if errClose := file.Close(); errWrite == nil {
++		errWrite = errClose
++	}
++	return errWrite
++}
++
++// scanSamples calls visit for every readable line. A line cut short by a crash is skipped.
++func scanSamples(path string, visit func(raw []byte, item sample)) error {
++	file, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer func() {
++		if errClose := file.Close(); errClose != nil {
++			log.Debugf("quota history close failed: %v", errClose)
++		}
++	}()
++	scanner := bufio.NewScanner(file)
++	for scanner.Scan() {
++		var item sample
++		if json.Unmarshal(scanner.Bytes(), &item) == nil && item.Key != "" && item.AtMs > 0 {
++			visit(scanner.Bytes(), item)
++		}
++	}
++	return scanner.Err()
++}
++
++// ReadHistory returns the recorded weekly limits and credit balances. A missing file is an empty
++// history.
++func ReadHistory(path string) (History, error) {
++	historyFileLock.Lock()
++	defer historyFileLock.Unlock()
++	history := History{Weekly: make(map[string][][2]float64), Credits: make(map[string][][2]float64)}
++	err := scanSamples(path, func(_ []byte, item sample) {
++		at := float64(item.AtMs)
++		if item.WeeklyLeft != nil {
++			history.Weekly[item.Key] = append(history.Weekly[item.Key], [2]float64{at, *item.WeeklyLeft})
++		}
++		if item.Credits != nil {
++			history.Credits[item.Key] = append(history.Credits[item.Key], [2]float64{at, *item.Credits})
++		}
++	})
++	if err != nil && !os.IsNotExist(err) {
++		return History{}, err
++	}
++	return history, nil
++}
++
++// pruneHistory rewrites the file without samples older than the retention window.
++func pruneHistory(path string, now time.Time) error {
++	historyFileLock.Lock()
++	defer historyFileLock.Unlock()
++	cutoff := now.Add(-historyRetention).UnixMilli()
++	var kept bytes.Buffer
++	dropped := 0
++	err := scanSamples(path, func(raw []byte, item sample) {
++		if item.AtMs < cutoff {
++			dropped++
++			return
++		}
++		kept.Write(raw)
++		kept.WriteByte('\n')
++	})
++	if err != nil {
++		if os.IsNotExist(err) {
++			return nil
++		}
++		return err
++	}
++	if dropped == 0 {
++		return nil
++	}
++	temporary := path + ".tmp"
++	if err = os.WriteFile(temporary, kept.Bytes(), 0o600); err != nil {
++		return err
++	}
++	return os.Rename(temporary, path)
++}
+diff --git a/internal/quotawatch/parse.go b/internal/quotawatch/parse.go
+new file mode 100644
+index 00000000..b3c856d0
+--- /dev/null
++++ b/internal/quotawatch/parse.go
+@@ -0,0 +1,196 @@
++// Package quotawatch reads each Claude and Codex account's usage limits in the background. The
++// readings steer soonest-reset routing and build the history behind the panel's pool chart.
++package quotawatch
++
++import (
++	"encoding/json"
++	"errors"
++	"strconv"
++	"strings"
++	"time"
++
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++const (
++	fiveHourSeconds = 5 * 3600
++	weekSeconds     = 7 * 24 * 3600
++	minMonthSeconds = 28 * 24 * 3600
++	maxMonthSeconds = 31 * 24 * 3600
++)
++
++var errNoWindows = errors.New("usage response has no limit windows")
++
++// parseClaudeUsage reads the Claude OAuth usage response.
++func parseClaudeUsage(body []byte, now time.Time) (coreauth.QuotaReading, error) {
++	var payload map[string]any
++	if err := json.Unmarshal(body, &payload); err != nil {
++		return coreauth.QuotaReading{}, err
++	}
++	reading := coreauth.QuotaReading{ObservedAt: now}
++	reading.WeeklyLeft, reading.WeeklyResetAt = claudeWindow(payload["seven_day"])
++	reading.FiveHourLeft, reading.FiveHourResetAt = claudeWindow(payload["five_hour"])
++	if reading.WeeklyLeft == nil && reading.FiveHourLeft == nil {
++		return coreauth.QuotaReading{}, errNoWindows
++	}
++	return reading, nil
++}
++
++func claudeWindow(raw any) (*float64, time.Time) {
++	window, ok := raw.(map[string]any)
++	if !ok {
++		return nil, time.Time{}
++	}
++	used, ok := numberValue(window["utilization"])
++	if !ok {
++		return nil, time.Time{}
++	}
++	return leftFromUsed(used), parseInstant(window["resets_at"])
++}
++
++// parseCodexUsage reads the Codex usage response. Windows are told apart by their length, with
++// primary and secondary order as the fallback for responses that do not state one.
++func parseCodexUsage(body []byte, now time.Time) (coreauth.QuotaReading, error) {
++	var payload map[string]any
++	if err := json.Unmarshal(body, &payload); err != nil {
++		return coreauth.QuotaReading{}, err
++	}
++	limits, _ := first(payload, "rate_limit", "rateLimit").(map[string]any)
++	primary, _ := first(limits, "primary_window", "primaryWindow").(map[string]any)
++	secondary, _ := first(limits, "secondary_window", "secondaryWindow").(map[string]any)
++
++	fiveHour, weekly := classifyWindow(primary, nil, nil)
++	fiveHour, weekly = classifyWindow(secondary, fiveHour, weekly)
++	if fiveHour == nil && primary != nil && !windowHasLength(primary) {
++		fiveHour = primary
++	}
++	if weekly == nil && secondary != nil && !windowHasLength(secondary) {
++		weekly = secondary
++	}
++
++	reached, _ := first(limits, "limit_reached", "limitReached").(bool)
++	if allowed, isSet := limits["allowed"].(bool); isSet && !allowed {
++		reached = true
++	}
++	reading := coreauth.QuotaReading{ObservedAt: now}
++	reading.WeeklyLeft, reading.WeeklyResetAt = codexWindow(weekly, reached, now)
++	reading.FiveHourLeft, reading.FiveHourResetAt = codexWindow(fiveHour, reached, now)
++	reading.CreditsLeft = codexCredits(payload)
++	if reading.WeeklyLeft == nil && reading.FiveHourLeft == nil && reading.CreditsLeft == nil {
++		return coreauth.QuotaReading{}, errNoWindows
++	}
++	return reading, nil
++}
++
++// codexCredits returns the credit balance. An unlimited balance has no number to chart, so it
++// reads as unknown.
++func codexCredits(payload map[string]any) *float64 {
++	credits, ok := payload["credits"].(map[string]any)
++	if !ok {
++		return nil
++	}
++	if unlimited, _ := credits["unlimited"].(bool); unlimited {
++		return nil
++	}
++	balance, ok := numberValue(credits["balance"])
++	if !ok {
++		hasCredits, isSet := first(credits, "has_credits", "hasCredits").(bool)
++		if !isSet || hasCredits {
++			return nil
++		}
++		balance = 0
++	}
++	if balance < 0 {
++		balance = 0
++	}
++	return &balance
++}
++
++func classifyWindow(window, fiveHour, weekly map[string]any) (map[string]any, map[string]any) {
++	if window == nil {
++		return fiveHour, weekly
++	}
++	seconds, _ := numberValue(first(window, "limit_window_seconds", "limitWindowSeconds"))
++	switch {
++	case seconds == fiveHourSeconds && fiveHour == nil:
++		fiveHour = window
++	case (seconds == weekSeconds || (seconds >= minMonthSeconds && seconds <= maxMonthSeconds)) && weekly == nil:
++		weekly = window
++	}
++	return fiveHour, weekly
++}
++
++func windowHasLength(window map[string]any) bool {
++	seconds, ok := numberValue(first(window, "limit_window_seconds", "limitWindowSeconds"))
++	return ok && seconds > 0
++}
++
++func codexWindow(window map[string]any, reached bool, now time.Time) (*float64, time.Time) {
++	if window == nil {
++		return nil, time.Time{}
++	}
++	resetAt := parseInstant(first(window, "reset_at", "resetAt"))
++	if resetAt.IsZero() {
++		if seconds, ok := numberValue(first(window, "reset_after_seconds", "resetAfterSeconds")); ok && seconds > 0 {
++			resetAt = now.Add(time.Duration(seconds * float64(time.Second)))
++		}
++	}
++	used, ok := numberValue(first(window, "used_percent", "usedPercent"))
++	if !ok {
++		if !reached || resetAt.IsZero() {
++			return nil, time.Time{}
++		}
++		used = 100
++	}
++	return leftFromUsed(used), resetAt
++}
++
++func first(values map[string]any, keys ...string) any {
++	for _, key := range keys {
++		if value, ok := values[key]; ok && value != nil {
++			return value
++		}
++	}
++	return nil
++}
++
++func leftFromUsed(used float64) *float64 {
++	left := 100 - used
++	if left < 0 {
++		left = 0
++	}
++	if left > 100 {
++		left = 100
++	}
++	return &left
++}
++
++func numberValue(raw any) (float64, bool) {
++	switch value := raw.(type) {
++	case float64:
++		return value, true
++	case string:
++		parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
++		return parsed, err == nil
++	default:
++		return 0, false
++	}
++}
++
++// parseInstant accepts an RFC 3339 string or a Unix time in seconds or milliseconds. Seconds stay
++// near 1e9 well past the year 2200 and milliseconds are near 1e12, so the size tells them apart.
++func parseInstant(raw any) time.Time {
++	if text, ok := raw.(string); ok {
++		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(text)); err == nil {
++			return parsed
++		}
++	}
++	number, ok := numberValue(raw)
++	if !ok || number <= 0 {
++		return time.Time{}
++	}
++	if number < 1e11 {
++		return time.UnixMilli(int64(number * 1000))
++	}
++	return time.UnixMilli(int64(number))
++}
+diff --git a/internal/quotawatch/watcher.go b/internal/quotawatch/watcher.go
+new file mode 100644
+index 00000000..de2c0218
+--- /dev/null
++++ b/internal/quotawatch/watcher.go
+@@ -0,0 +1,280 @@
++package quotawatch
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagecache"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	// Interval is how often each account's limits are read.
++	Interval = 10 * time.Minute
++
++	tickInterval   = time.Minute
++	pruneInterval  = 24 * time.Hour
++	requestTimeout = 20 * time.Second
++	// A 429 waits 5 minutes, then 10, 20 and at most 30 while it keeps happening.
++	rateLimitBackoff    = 5 * time.Minute
++	maxRateLimitBackoff = 30 * time.Minute
++	maxResponseBytes    = 1 << 20
++
++	claudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
++	codexUsageURL  = "https://chatgpt.com/backend-api/wham/usage"
++)
++
++// claudeHeaders and codexHeaders match the panel's own usage reads.
++var (
++	claudeHeaders = map[string]string{
++		"User-Agent":     "claude-cli/2.1.280 (external, cli)",
++		"Content-Type":   "application/json",
++		"anthropic-beta": "oauth-2025-04-20",
++	}
++	codexHeaders = map[string]string{
++		"Content-Type": "application/json",
++		"User-Agent":   "codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)",
++	}
++)
++
++// Options configures a Watcher.
++type Options struct {
++	Manager     *coreauth.Manager
++	Readings    *coreauth.QuotaReadings
++	HistoryPath string
++	// ProxyURL returns the global proxy setting, read on every pass so config edits apply.
++	ProxyURL func() string
++	// URLs replaces the provider endpoints. Tests set it.
++	URLs map[string]string
++}
++
++// Watcher reads each account's limits on a schedule. It holds no tokens of its own: each pass
++// takes the current access token from the auth manager, which keeps it refreshed.
++type Watcher struct {
++	options Options
++	next    map[string]time.Time
++	retries map[string]int
++	limited map[string]int
++	pruned  time.Time
++}
++
++// New creates a Watcher.
++func New(options Options) *Watcher {
++	if options.URLs == nil {
++		options.URLs = map[string]string{"claude": claudeUsageURL, "codex": codexUsageURL}
++	}
++	return &Watcher{options: options, next: make(map[string]time.Time), retries: make(map[string]int), limited: make(map[string]int)}
++}
++
++// Run reads right away and then until ctx ends. A timer can stop counting while the machine
++// sleeps, so it only wakes the loop: each account's due time is compared against the wall clock,
++// which brings the reads back within a minute of waking.
++func (w *Watcher) Run(ctx context.Context) {
++	w.Poll(ctx, time.Now())
++	ticker := time.NewTicker(tickInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++			w.Poll(ctx, time.Now())
++		}
++	}
++}
++
++// Poll reads every account that is due and records the results.
++func (w *Watcher) Poll(ctx context.Context, now time.Time) {
++	now = now.Round(0)
++	present := make(map[string]struct{})
++	var samples []sample
++	for _, auth := range w.options.Manager.List() {
++		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled {
++			continue
++		}
++		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
++		endpoint, supported := w.options.URLs[provider]
++		token := accessToken(auth)
++		if !supported || token == "" {
++			continue
++		}
++		present[auth.ID] = struct{}{}
++		if due, seen := w.next[auth.ID]; seen && now.Before(due) {
++			continue
++		}
++		reading, delay, err := w.read(ctx, auth, provider, endpoint, token, now)
++		w.next[auth.ID] = now.Add(delay)
++		if err != nil {
++			log.WithField("auth", authLabel(auth)).Debugf("quota read failed: %v", err)
++			continue
++		}
++		w.options.Readings.Set(auth.ID, reading)
++		samples = append(samples, sample{
++			AtMs:       now.UnixMilli(),
++			Key:        authLabel(auth),
++			Provider:   provider,
++			WeeklyLeft: reading.WeeklyLeft,
++			FiveLeft:   reading.FiveHourLeft,
++			Credits:    reading.CreditsLeft,
++		})
++	}
++	w.options.Readings.Retain(present)
++	for id := range w.next {
++		if _, keep := present[id]; !keep {
++			delete(w.next, id)
++			delete(w.retries, id)
++			delete(w.limited, id)
++		}
++	}
++	if err := appendSamples(w.options.HistoryPath, samples); err != nil {
++		log.Warnf("quota history write failed: %v", err)
++	}
++	if now.Sub(w.pruned) >= pruneInterval {
++		w.pruned = now
++		if err := pruneHistory(w.options.HistoryPath, now); err != nil {
++			log.Warnf("quota history prune failed: %v", err)
++		}
++	}
++}
++
++// read performs one usage request and returns how long to wait before the next one.
++func (w *Watcher) read(ctx context.Context, auth *coreauth.Auth, provider, endpoint, token string, now time.Time) (coreauth.QuotaReading, time.Duration, error) {
++	// A hung read must not stall the other accounts. This is a short background probe, not a
++	// proxied stream, so it is an exception to the no-timeout rule, like the management APICall.
++	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
++	if err != nil {
++		return coreauth.QuotaReading{}, Interval, err
++	}
++	headers := claudeHeaders
++	if provider == "codex" {
++		headers = codexHeaders
++		if accountID, ok := auth.Metadata["account_id"].(string); ok && accountID != "" {
++			req.Header.Set("Chatgpt-Account-Id", accountID)
++		}
++	}
++	for key, value := range headers {
++		req.Header.Set(key, value)
++	}
++	req.Header.Set("Authorization", "Bearer "+token)
++
++	client := w.client(auth)
++	defer client.CloseIdleConnections()
++	resp, err := client.Do(req)
++	if err != nil {
++		return coreauth.QuotaReading{}, w.retryDelay(auth.ID), err
++	}
++	defer func() {
++		if errClose := resp.Body.Close(); errClose != nil {
++			log.Debugf("quota response close failed: %v", errClose)
++		}
++	}()
++	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
++	if err != nil {
++		return coreauth.QuotaReading{}, w.retryDelay(auth.ID), err
++	}
++
++	switch {
++	case resp.StatusCode == http.StatusTooManyRequests:
++		delete(w.retries, auth.ID)
++		return coreauth.QuotaReading{}, w.rateLimitDelay(auth.ID, resp.Header.Get("Retry-After")), fmt.Errorf("status %d", resp.StatusCode)
++	case resp.StatusCode >= 500:
++		return coreauth.QuotaReading{}, w.retryDelay(auth.ID), fmt.Errorf("status %d", resp.StatusCode)
++	case resp.StatusCode != http.StatusOK:
++		delete(w.retries, auth.ID)
++		return coreauth.QuotaReading{}, Interval, fmt.Errorf("status %d", resp.StatusCode)
++	}
++	delete(w.retries, auth.ID)
++	delete(w.limited, auth.ID)
++	// Share the good read so a panel refresh right after it does not spend another request.
++	usagecache.Shared.Store(usagecache.Key(auth.ID, endpoint), resp.Header.Clone(), string(body))
++
++	var reading coreauth.QuotaReading
++	if provider == "codex" {
++		reading, err = parseCodexUsage(body, now)
++	} else {
++		reading, err = parseClaudeUsage(body, now)
++	}
++	return reading, Interval, err
++}
++
++func (w *Watcher) client(auth *coreauth.Auth) *http.Client {
++	proxy := strings.TrimSpace(auth.ProxyURL)
++	if proxy == "" && w.options.ProxyURL != nil {
++		proxy = strings.TrimSpace(w.options.ProxyURL())
++	}
++	client := &http.Client{}
++	if proxy != "" {
++		if transport, _, err := proxyutil.BuildHTTPTransport(proxy); err == nil && transport != nil {
++			client.Transport = transport
++			return client
++		}
++	}
++	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
++		direct := transport.Clone()
++		direct.Proxy = nil
++		client.Transport = direct
++	}
++	return client
++}
++
++// retryDelay doubles from one minute up to the normal interval. A network that is still coming
++// back after sleep recovers quickly this way, without hammering a provider that is down.
++func (w *Watcher) retryDelay(authID string) time.Duration {
++	delay := tickInterval << w.retries[authID]
++	if delay >= Interval {
++		return Interval
++	}
++	w.retries[authID]++
++	return delay
++}
++
++// rateLimitDelay backs off further on each 429 in a row. A Retry-After header longer than that
++// is honored up to an hour.
++func (w *Watcher) rateLimitDelay(authID, header string) time.Duration {
++	delay := rateLimitBackoff << w.limited[authID]
++	if delay >= maxRateLimitBackoff {
++		delay = maxRateLimitBackoff
++	} else {
++		w.limited[authID]++
++	}
++	if seconds, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && seconds > 0 {
++		asked := min(time.Duration(seconds)*time.Second, time.Hour)
++		delay = max(delay, asked)
++	}
++	return delay
++}
++
++// authLabel is the name the panel uses for this account, its credential file name.
++func authLabel(auth *coreauth.Auth) string {
++	if name := strings.TrimSpace(auth.FileName); name != "" {
++		return name
++	}
++	return auth.ID
++}
++
++// accessToken returns an OAuth access token. Accounts added by API key have no usage limits to
++// read, so other credential kinds are ignored.
++func accessToken(auth *coreauth.Auth) string {
++	for _, key := range []string{"accessToken", "access_token"} {
++		if value, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
++			return strings.TrimSpace(value)
++		}
++	}
++	if nested, ok := auth.Metadata["token"].(map[string]any); ok {
++		for _, key := range []string{"accessToken", "access_token"} {
++			if value, isString := nested[key].(string); isString && strings.TrimSpace(value) != "" {
++				return strings.TrimSpace(value)
++			}
++		}
++	}
++	return ""
++}
+diff --git a/internal/quotawatch/watcher_test.go b/internal/quotawatch/watcher_test.go
+new file mode 100644
+index 00000000..12ed3add
+--- /dev/null
++++ b/internal/quotawatch/watcher_test.go
+@@ -0,0 +1,341 @@
++package quotawatch
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++const testToken = "test-access-token-value"
++
++func TestParseClaudeUsage(t *testing.T) {
++	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
++	reading, err := parseClaudeUsage([]byte(`{
++		"five_hour": {"utilization": 30, "resets_at": "2026-11-07T14:00:00.123456+00:00"},
++		"seven_day": {"utilization": "75.5", "resets_at": "2026-11-09T12:00:00Z"}
++	}`), now)
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	if *reading.WeeklyLeft != 24.5 || *reading.FiveHourLeft != 70 {
++		t.Fatalf("left = %v, %v", *reading.WeeklyLeft, *reading.FiveHourLeft)
++	}
++	if want := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC); !reading.WeeklyResetAt.Equal(want) {
++		t.Fatalf("weekly reset = %v", reading.WeeklyResetAt)
++	}
++
++	untouched, err := parseClaudeUsage([]byte(`{"seven_day": {"utilization": 0, "resets_at": null}, "five_hour": null}`), now)
++	if err != nil {
++		t.Fatalf("parse untouched: %v", err)
++	}
++	if !untouched.WeeklyResetAt.IsZero() || *untouched.WeeklyLeft != 100 || untouched.FiveHourLeft != nil {
++		t.Fatalf("untouched = %+v", untouched)
++	}
++
++	if _, err = parseClaudeUsage([]byte(`{"error": "nope"}`), now); err == nil {
++		t.Fatal("expected an error without windows")
++	}
++}
++
++func TestParseCodexUsage(t *testing.T) {
++	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
++
++	t.Run("classifies windows by length", func(t *testing.T) {
++		reading, err := parseCodexUsage([]byte(`{"rate_limit": {
++			"primary_window": {"used_percent": 90, "limit_window_seconds": 604800, "reset_at": 1794312000},
++			"secondary_window": {"used_percent": 10, "limit_window_seconds": 18000, "reset_after_seconds": 3600}
++		}}`), now)
++		if err != nil {
++			t.Fatalf("parse: %v", err)
++		}
++		if *reading.WeeklyLeft != 10 || *reading.FiveHourLeft != 90 {
++			t.Fatalf("left = %v, %v", *reading.WeeklyLeft, *reading.FiveHourLeft)
++		}
++		if reading.WeeklyResetAt.Unix() != 1794312000 {
++			t.Fatalf("weekly reset = %v", reading.WeeklyResetAt)
++		}
++		if !reading.FiveHourResetAt.Equal(now.Add(time.Hour)) {
++			t.Fatalf("five hour reset = %v", reading.FiveHourResetAt)
++		}
++	})
++
++	t.Run("falls back to window order", func(t *testing.T) {
++		reading, err := parseCodexUsage([]byte(`{"rate_limit": {
++			"primary_window": {"used_percent": 20},
++			"secondary_window": {"used_percent": 40}
++		}}`), now)
++		if err != nil {
++			t.Fatalf("parse: %v", err)
++		}
++		if *reading.FiveHourLeft != 80 || *reading.WeeklyLeft != 60 {
++			t.Fatalf("left = %v, %v", *reading.FiveHourLeft, *reading.WeeklyLeft)
++		}
++	})
++
++	t.Run("a weekly-only plan does not count as a five hour limit", func(t *testing.T) {
++		reading, err := parseCodexUsage([]byte(`{"rate_limit": {
++			"primary_window": {"used_percent": 20, "limit_window_seconds": 604800}
++		}}`), now)
++		if err != nil {
++			t.Fatalf("parse: %v", err)
++		}
++		if reading.FiveHourLeft != nil || *reading.WeeklyLeft != 80 {
++			t.Fatalf("reading = %+v", reading)
++		}
++	})
++
++	t.Run("a reached limit with no percentage reads as empty", func(t *testing.T) {
++		reading, err := parseCodexUsage([]byte(`{"rate_limit": {"limit_reached": true,
++			"primary_window": {"limit_window_seconds": 604800, "reset_after_seconds": 60}
++		}}`), now)
++		if err != nil {
++			t.Fatalf("parse: %v", err)
++		}
++		if *reading.WeeklyLeft != 0 {
++			t.Fatalf("weekly left = %v", *reading.WeeklyLeft)
++		}
++	})
++	// The shape of a real free-plan response: a used-up 30-day window, running on credits.
++	t.Run("credits are read alongside a used-up monthly limit", func(t *testing.T) {
++		reading, err := parseCodexUsage([]byte(`{"plan_type": "free",
++			"rate_limit": {"allowed": false, "limit_reached": true,
++				"primary_window": {"used_percent": 100, "limit_window_seconds": 2592000,
++					"reset_after_seconds": 782717, "reset_at": 1794862621},
++				"secondary_window": null},
++			"credits": {"has_credits": true, "unlimited": false, "balance": "1117.4813325000"}}`), now)
++		if err != nil {
++			t.Fatalf("parse: %v", err)
++		}
++		if *reading.WeeklyLeft != 0 || reading.CreditsLeft == nil || *reading.CreditsLeft != 1117.4813325 {
++			t.Fatalf("reading = %+v", reading)
++		}
++	})
++
++	t.Run("credits alone are a reading, unlimited credits are not a number", func(t *testing.T) {
++		reading, err := parseCodexUsage([]byte(`{"credits": {"balance": "12.5"}}`), now)
++		if err != nil || *reading.CreditsLeft != 12.5 {
++			t.Fatalf("reading = %+v, %v", reading, err)
++		}
++		if _, err = parseCodexUsage([]byte(`{"credits": {"unlimited": true}}`), now); err == nil {
++			t.Fatal("unlimited credits with no windows should not be a reading")
++		}
++	})
++}
++
++func newWatcher(t *testing.T, handler http.HandlerFunc, auths ...*coreauth.Auth) (*Watcher, string) {
++	t.Helper()
++	server := httptest.NewServer(handler)
++	t.Cleanup(server.Close)
++	manager := coreauth.NewManager(nil, nil, nil)
++	for _, auth := range auths {
++		if _, err := manager.Register(coreauth.WithSkipPersist(context.Background()), auth); err != nil {
++			t.Fatalf("register: %v", err)
++		}
++	}
++	path := filepath.Join(t.TempDir(), "data", "quota-history.jsonl")
++	return New(Options{
++		Manager:     manager,
++		Readings:    coreauth.NewQuotaReadings(),
++		HistoryPath: path,
++		URLs:        map[string]string{"claude": server.URL, "codex": server.URL},
++	}), path
++}
++
++func codexAuth(id string) *coreauth.Auth {
++	return &coreauth.Auth{
++		ID:       id,
++		Provider: "codex",
++		FileName: id + ".json",
++		Metadata: map[string]any{"access_token": testToken},
++	}
++}
++
++func claudeAuth(id string) *coreauth.Auth {
++	return &coreauth.Auth{
++		ID:       id,
++		Provider: "claude",
++		FileName: id + ".json",
++		Metadata: map[string]any{"access_token": testToken},
++	}
++}
++
++func TestPollRecordsReadingsAndHistoryWithoutTokens(t *testing.T) {
++	var authHeader atomic.Value
++	watcher, path := newWatcher(t, func(w http.ResponseWriter, r *http.Request) {
++		authHeader.Store(r.Header.Get("Authorization"))
++		_, _ = w.Write([]byte(`{"seven_day": {"utilization": 25, "resets_at": "2030-01-01T00:00:00Z"}}`))
++	}, claudeAuth("one"), &coreauth.Auth{ID: "keyed", Provider: "claude", Attributes: map[string]string{"api_key": "x"}})
++
++	now := time.Now()
++	watcher.Poll(context.Background(), now)
++
++	if got := authHeader.Load(); got != "Bearer "+testToken {
++		t.Fatalf("authorization header was not the account's token")
++	}
++	if reading, ok := watcher.options.Readings.Get("one"); !ok || *reading.WeeklyLeft != 75 {
++		t.Fatalf("reading = %+v, %v", reading, ok)
++	}
++	if _, ok := watcher.options.Readings.Get("keyed"); ok {
++		t.Fatal("API key account should not be read")
++	}
++
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatalf("read history: %v", err)
++	}
++	if strings.Contains(string(raw), testToken) {
++		t.Fatal("history file contains a token")
++	}
++	history, err := ReadHistory(path)
++	if err != nil {
++		t.Fatalf("ReadHistory: %v", err)
++	}
++	samples := history.Weekly["one.json"]
++	if len(samples) != 1 || samples[0][0] != float64(now.UnixMilli()) || samples[0][1] != 75 {
++		t.Fatalf("samples = %v", samples)
++	}
++}
++
++func TestPollWaitsForInterval(t *testing.T) {
++	var calls atomic.Int32
++	watcher, _ := newWatcher(t, func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		_, _ = w.Write([]byte(`{"seven_day": {"utilization": 25, "resets_at": null}}`))
++	}, claudeAuth("one"))
++
++	start := time.Now()
++	watcher.Poll(context.Background(), start)
++	watcher.Poll(context.Background(), start.Add(time.Minute))
++	if calls.Load() != 1 {
++		t.Fatalf("calls = %d, want 1 before the interval passes", calls.Load())
++	}
++	// A wake from sleep shows up as a jump in wall-clock time.
++	watcher.Poll(context.Background(), start.Add(8*time.Hour))
++	if calls.Load() != 2 {
++		t.Fatalf("calls = %d, want 2 after the interval passes", calls.Load())
++	}
++}
++
++func TestPollBacksOffOnFailures(t *testing.T) {
++	var status atomic.Int32
++	status.Store(http.StatusTooManyRequests)
++	var calls atomic.Int32
++	watcher, path := newWatcher(t, func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		w.WriteHeader(int(status.Load()))
++	}, claudeAuth("one"))
++
++	start := time.Now()
++	watcher.Poll(context.Background(), start)
++	watcher.Poll(context.Background(), start.Add(rateLimitBackoff-tickInterval))
++	if calls.Load() != 1 {
++		t.Fatalf("calls = %d, a 429 should wait five minutes", calls.Load())
++	}
++	start = start.Add(rateLimitBackoff)
++	watcher.Poll(context.Background(), start)
++	watcher.Poll(context.Background(), start.Add(2*rateLimitBackoff-tickInterval))
++	if calls.Load() != 2 {
++		t.Fatalf("calls = %d, a second 429 in a row should wait ten minutes", calls.Load())
++	}
++	if _, err := os.Stat(path); err == nil {
++		t.Fatal("a failed read should not write history")
++	}
++
++	status.Store(http.StatusBadGateway)
++	retried := start.Add(2 * rateLimitBackoff)
++	watcher.Poll(context.Background(), retried)
++	watcher.Poll(context.Background(), retried.Add(tickInterval))
++	if calls.Load() != 4 {
++		t.Fatalf("calls = %d, a server error should retry after a minute", calls.Load())
++	}
++}
++
++func TestPollForgetsRemovedAccounts(t *testing.T) {
++	watcher, _ := newWatcher(t, func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(`{"seven_day": {"utilization": 25, "resets_at": null}}`))
++	}, claudeAuth("one"))
++	watcher.options.Readings.Set("gone", coreauth.QuotaReading{})
++
++	watcher.Poll(context.Background(), time.Now())
++
++	if _, ok := watcher.options.Readings.Get("gone"); ok {
++		t.Fatal("reading for a removed account should be dropped")
++	}
++}
++
++func TestHistoryPruneAndTornLines(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "data", "quota-history.jsonl")
++	now := time.Now()
++	left := 50.0
++	err := appendSamples(path, []sample{
++		{AtMs: now.Add(-historyRetention - time.Hour).UnixMilli(), Key: "a.json", WeeklyLeft: &left},
++		{AtMs: now.Add(-time.Hour).UnixMilli(), Key: "a.json", WeeklyLeft: &left},
++	})
++	if err != nil {
++		t.Fatalf("append: %v", err)
++	}
++	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
++	if err != nil {
++		t.Fatalf("open: %v", err)
++	}
++	_, _ = file.WriteString(`{"t":17`)
++	_ = file.Close()
++
++	if err = pruneHistory(path, now); err != nil {
++		t.Fatalf("prune: %v", err)
++	}
++	history, err := ReadHistory(path)
++	if err != nil {
++		t.Fatalf("read: %v", err)
++	}
++	if len(history.Weekly["a.json"]) != 1 {
++		t.Fatalf("history = %v", history)
++	}
++
++	empty, err := ReadHistory(filepath.Join(t.TempDir(), "missing.jsonl"))
++	if err != nil || len(empty.Weekly) != 0 || len(empty.Credits) != 0 {
++		t.Fatalf("missing file = %v, %v", empty, err)
++	}
++}
++
++func TestRateLimitDelayHonorsRetryAfter(t *testing.T) {
++	watcher := New(Options{})
++	if got := watcher.rateLimitDelay("one", "3600"); got != time.Hour {
++		t.Fatalf("delay = %v, want the hour the provider asked for", got)
++	}
++	if got := watcher.rateLimitDelay("one", "86400"); got != time.Hour {
++		t.Fatalf("delay = %v, want Retry-After capped at an hour", got)
++	}
++	for range 5 {
++		watcher.rateLimitDelay("two", "")
++	}
++	if got := watcher.rateLimitDelay("two", ""); got != maxRateLimitBackoff {
++		t.Fatalf("delay = %v, want the cap", got)
++	}
++}
++
++func TestHistoryRecordsCredits(t *testing.T) {
++	watcher, path := newWatcher(t, func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(`{"rate_limit": {"primary_window": {"used_percent": 100, "limit_window_seconds": 2592000}},
++			"credits": {"balance": "40.5"}}`))
++	}, codexAuth("cx"))
++
++	watcher.Poll(context.Background(), time.Now())
++
++	history, err := ReadHistory(path)
++	if err != nil {
++		t.Fatalf("ReadHistory: %v", err)
++	}
++	credits := history.Credits["cx.json"]
++	if len(credits) != 1 || credits[0][1] != 40.5 {
++		t.Fatalf("credits = %v", credits)
++	}
++}
+diff --git a/internal/registry/fork_unknown_claude.go b/internal/registry/fork_unknown_claude.go
+new file mode 100644
+index 00000000..11d3936c
+--- /dev/null
++++ b/internal/registry/fork_unknown_claude.go
+@@ -0,0 +1,14 @@
++package registry
++
++import "strings"
++
++// IsUnregisteredClaudeModel reports whether modelID is a claude-* model that no credential
++// registers. A new Claude model ships before the catalog lists it; such requests are routed to
++// every Claude credential instead of failing with "unknown provider for model".
++func (r *ModelRegistry) IsUnregisteredClaudeModel(modelID string) bool {
++	modelID = strings.TrimSpace(modelID)
++	if !strings.HasPrefix(strings.ToLower(modelID), "claude-") {
++		return false
++	}
++	return len(r.GetModelProviders(modelID)) == 0 && len(r.GetModelProviders(strings.ToLower(modelID))) == 0
++}
+diff --git a/internal/usagecache/usagecache.go b/internal/usagecache/usagecache.go
+new file mode 100644
+index 00000000..8e809984
+--- /dev/null
++++ b/internal/usagecache/usagecache.go
+@@ -0,0 +1,98 @@
++// Package usagecache shares plan-usage reads between the management api-call endpoint and the
++// quota collector. Anthropic and ChatGPT rate-limit the usage endpoints hard, so the panel, T3
++// Code and the collector would otherwise take turns getting a 429 for the same account.
++package usagecache
++
++import (
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	// FreshFor is how long a good read is served without asking the provider again.
++	FreshFor = 2 * time.Minute
++	// StaleFor is how long the last good read stands in for a rate-limited one.
++	StaleFor = 30 * time.Minute
++)
++
++// Entry is one successful usage response.
++type Entry struct {
++	Header map[string][]string
++	Body   string
++	At     time.Time
++}
++
++// Cache holds the last good usage response per account and URL.
++type Cache struct {
++	mu      sync.Mutex
++	now     func() time.Time
++	entries map[string]Entry
++}
++
++// New creates an empty cache.
++func New() *Cache {
++	return NewWithClock(time.Now)
++}
++
++// NewWithClock creates an empty cache that reads time from now. Tests use it.
++func NewWithClock(now func() time.Time) *Cache {
++	return &Cache{now: now, entries: make(map[string]Entry)}
++}
++
++// Shared is the process-wide cache.
++var Shared = New()
++
++// IsUsageRequest reports whether a request reads plan usage. It matches on the path so every
++// host spelling of the endpoint shares the policy.
++func IsUsageRequest(method, rawURL string) bool {
++	if !strings.EqualFold(strings.TrimSpace(method), http.MethodGet) {
++		return false
++	}
++	parsed, err := url.Parse(strings.TrimSpace(rawURL))
++	if err != nil {
++		return false
++	}
++	path := strings.TrimRight(parsed.Path, "/")
++	return strings.HasSuffix(path, "/api/oauth/usage") || strings.HasSuffix(path, "/wham/usage")
++}
++
++// Key names one account's read of one URL.
++func Key(authID, rawURL string) string {
++	return authID + "|" + rawURL
++}
++
++// Fresh returns a read younger than FreshFor.
++func (c *Cache) Fresh(key string) (Entry, bool) {
++	return c.within(key, FreshFor)
++}
++
++// Stale returns the last good read if it is younger than StaleFor.
++func (c *Cache) Stale(key string) (Entry, bool) {
++	return c.within(key, StaleFor)
++}
++
++func (c *Cache) within(key string, age time.Duration) (Entry, bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	entry, ok := c.entries[key]
++	if !ok || c.now().Sub(entry.At) >= age {
++		return Entry{}, false
++	}
++	return entry, true
++}
++
++// Store records a successful read and drops reads too old to ever be served.
++func (c *Cache) Store(key string, header map[string][]string, body string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	now := c.now()
++	for k, entry := range c.entries {
++		if now.Sub(entry.At) >= StaleFor {
++			delete(c.entries, k)
++		}
++	}
++	c.entries[key] = Entry{Header: header, Body: body, At: now}
++}
+diff --git a/internal/usagecache/usagecache_test.go b/internal/usagecache/usagecache_test.go
+new file mode 100644
+index 00000000..ecf5f161
+--- /dev/null
++++ b/internal/usagecache/usagecache_test.go
+@@ -0,0 +1,65 @@
++package usagecache
++
++import (
++	"testing"
++	"time"
++)
++
++func TestCacheFreshAndStaleWindows(t *testing.T) {
++	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
++	c := New()
++	c.now = func() time.Time { return now }
++	key := Key("acct", "https://api.anthropic.com/api/oauth/usage")
++
++	if _, ok := c.Fresh(key); ok {
++		t.Fatal("empty cache returned a fresh entry")
++	}
++	c.Store(key, map[string][]string{"X": {"1"}}, `{"ok":true}`)
++
++	now = now.Add(FreshFor - time.Second)
++	if entry, ok := c.Fresh(key); !ok || entry.Body != `{"ok":true}` {
++		t.Fatalf("Fresh() inside window = %v, %v", entry, ok)
++	}
++	now = now.Add(2 * time.Second)
++	if _, ok := c.Fresh(key); ok {
++		t.Fatal("Fresh() returned an entry past FreshFor")
++	}
++	if _, ok := c.Stale(key); !ok {
++		t.Fatal("Stale() lost the entry before StaleFor")
++	}
++	now = now.Add(StaleFor)
++	if _, ok := c.Stale(key); ok {
++		t.Fatal("Stale() returned an entry past StaleFor")
++	}
++}
++
++func TestCacheStoreDropsExpiredEntries(t *testing.T) {
++	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
++	c := New()
++	c.now = func() time.Time { return now }
++	c.Store("old", nil, "a")
++	now = now.Add(StaleFor + time.Minute)
++	c.Store("new", nil, "b")
++	if len(c.entries) != 1 {
++		t.Fatalf("entries = %d, want 1 after expiry sweep", len(c.entries))
++	}
++}
++
++func TestIsUsageRequest(t *testing.T) {
++	cases := []struct {
++		method, url string
++		want        bool
++	}{
++		{"GET", "https://api.anthropic.com/api/oauth/usage", true},
++		{"get", "https://chatgpt.com/backend-api/wham/usage", true},
++		{"GET", "http://127.0.0.1:9/api/oauth/usage/", true},
++		{"POST", "https://api.anthropic.com/api/oauth/usage", false},
++		{"GET", "https://api.anthropic.com/v1/messages", false},
++		{"GET", "not a url %%", false},
++	}
++	for _, tc := range cases {
++		if got := IsUsageRequest(tc.method, tc.url); got != tc.want {
++			t.Errorf("IsUsageRequest(%q, %q) = %v, want %v", tc.method, tc.url, got, tc.want)
++		}
++	}
++}
+diff --git a/sdk/api/handlers/fork_codex_limit.go b/sdk/api/handlers/fork_codex_limit.go
+new file mode 100644
+index 00000000..b39b34c4
+--- /dev/null
++++ b/sdk/api/handlers/fork_codex_limit.go
+@@ -0,0 +1,84 @@
++package handlers
++
++import (
++	"errors"
++	"math"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/gin-gonic/gin"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++const (
++	codexPrimaryWindowMinutes   = 300
++	codexSecondaryWindowMinutes = 10080
++	// A reset further out than the five-hour window can only be the weekly one.
++	codexWeeklyAfter = 5 * time.Hour
++)
++
++// codexLimitResetAt reports when a Codex plan that err says is used up comes back. It reads both
++// the proxy's own cooldown error and an upstream usage_limit_reached body.
++func codexLimitResetAt(err error, now time.Time) (time.Time, bool) {
++	if err == nil {
++		return time.Time{}, false
++	}
++	var plan interface{ PlanLimitResetAt() (time.Time, bool) }
++	if errors.As(err, &plan) && plan != nil {
++		if at, ok := plan.PlanLimitResetAt(); ok {
++			return at, true
++		}
++	}
++	return usageLimitResetFromBody(err.Error(), now)
++}
++
++func usageLimitResetFromBody(text string, now time.Time) (time.Time, bool) {
++	start := strings.Index(text, "{")
++	if start < 0 {
++		return time.Time{}, false
++	}
++	body := text[start:]
++	if !ojson.Valid(body) || !strings.EqualFold(strings.TrimSpace(ojson.Get(body, "error.type").String()), coreauth.UsageLimitReachedType) {
++		return time.Time{}, false
++	}
++	if resetsAt := ojson.Get(body, "error.resets_at").Int(); resetsAt > now.Unix() {
++		return time.Unix(resetsAt, 0), true
++	}
++	if resetsIn := ojson.Get(body, "error.resets_in_seconds").Int(); resetsIn > 0 {
++		return now.Add(time.Duration(resetsIn) * time.Second), true
++	}
++	return time.Time{}, false
++}
++
++// writeCodexLimitHeaders gives Codex's rate-limit display, and T3 Code's Limits card, the reset of
++// a used-up plan. Headers the upstream already sent are left alone.
++func writeCodexLimitHeaders(c *gin.Context, err error) {
++	header := c.Writer.Header()
++	for key := range header {
++		lower := strings.ToLower(key)
++		if strings.HasPrefix(lower, "x-codex-primary-") || strings.HasPrefix(lower, "x-codex-secondary-") {
++			return
++		}
++	}
++	now := time.Now()
++	resetAt, ok := codexLimitResetAt(err, now)
++	if !ok {
++		return
++	}
++	setCodexLimitHeaders(header, resetAt, now)
++}
++
++func setCodexLimitHeaders(header http.Header, resetAt, now time.Time) {
++	wait := resetAt.Sub(now)
++	prefix, minutes := "x-codex-primary", codexPrimaryWindowMinutes
++	if wait > codexWeeklyAfter {
++		prefix, minutes = "x-codex-secondary", codexSecondaryWindowMinutes
++	}
++	header.Set(prefix+"-used-percent", "100")
++	header.Set(prefix+"-window-minutes", strconv.Itoa(minutes))
++	header.Set(prefix+"-reset-after-seconds", strconv.Itoa(max(0, int(math.Ceil(wait.Seconds())))))
++	header.Set(prefix+"-reset-at", strconv.FormatInt(resetAt.Unix(), 10))
++}
+diff --git a/sdk/api/handlers/fork_codex_limit_test.go b/sdk/api/handlers/fork_codex_limit_test.go
+new file mode 100644
+index 00000000..82716711
+--- /dev/null
++++ b/sdk/api/handlers/fork_codex_limit_test.go
+@@ -0,0 +1,107 @@
++package handlers
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
++)
++
++// planLimitError stands in for the auth manager's cooldown error once a Codex plan is used up.
++type planLimitError struct{ at time.Time }
++
++func (e planLimitError) Error() string                       { return `{"error":{"code":"model_cooldown"}}` }
++func (e planLimitError) PlanLimitResetAt() (time.Time, bool) { return e.at, true }
++
++func writeError(t *testing.T, err error, preset http.Header) http.Header {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++	for key, values := range preset {
++		for _, value := range values {
++			c.Writer.Header().Add(key, value)
++		}
++	}
++	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
++	handler.WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, Error: err})
++	return recorder.Header()
++}
++
++func TestWriteErrorResponse_CodexPlanLimitHeaders(t *testing.T) {
++	t.Run("cooldown error within five hours is the primary window", func(t *testing.T) {
++		resetAt := time.Now().Add(3 * time.Hour)
++		header := writeError(t, planLimitError{at: resetAt}, nil)
++		if header.Get("x-codex-primary-used-percent") != "100" || header.Get("x-codex-primary-window-minutes") != "300" {
++			t.Fatalf("primary headers = %v", header)
++		}
++		if got := header.Get("x-codex-primary-reset-at"); got != strconv.FormatInt(resetAt.Unix(), 10) {
++			t.Fatalf("reset-at = %q, want %d", got, resetAt.Unix())
++		}
++		if header.Get("x-codex-secondary-used-percent") != "" {
++			t.Fatalf("secondary headers set for a short reset: %v", header)
++		}
++	})
++
++	t.Run("a reset beyond five hours is labeled weekly", func(t *testing.T) {
++		header := writeError(t, planLimitError{at: time.Now().Add(30 * time.Hour)}, nil)
++		if header.Get("x-codex-secondary-used-percent") != "100" || header.Get("x-codex-secondary-window-minutes") != "10080" {
++			t.Fatalf("secondary headers = %v", header)
++		}
++		if header.Get("x-codex-primary-used-percent") != "" {
++			t.Fatalf("primary headers set for a weekly reset: %v", header)
++		}
++	})
++
++	t.Run("upstream usage_limit_reached body supplies the reset", func(t *testing.T) {
++		body := `{"error":{"type":"usage_limit_reached","plan_type":"plus","resets_in_seconds":600}}`
++		header := writeError(t, errors.New(body), nil)
++		after, err := strconv.Atoi(header.Get("x-codex-primary-reset-after-seconds"))
++		if err != nil || after < 595 || after > 600 {
++			t.Fatalf("reset-after-seconds = %q, want about 600", header.Get("x-codex-primary-reset-after-seconds"))
++		}
++	})
++
++	t.Run("an absolute resets_at in the body is used", func(t *testing.T) {
++		resetAt := time.Now().Add(48 * time.Hour).Unix()
++		body := `{"error":{"type":"usage_limit_reached","resets_at":` + strconv.FormatInt(resetAt, 10) + `}}`
++		header := writeError(t, errors.New(body), nil)
++		if got := header.Get("x-codex-secondary-reset-at"); got != strconv.FormatInt(resetAt, 10) {
++			t.Fatalf("secondary reset-at = %q, want %d", got, resetAt)
++		}
++	})
++
++	t.Run("headers the upstream already sent are kept", func(t *testing.T) {
++		preset := http.Header{"X-Codex-Primary-Used-Percent": {"87"}}
++		header := writeError(t, planLimitError{at: time.Now().Add(time.Hour)}, preset)
++		if got := header.Get("x-codex-primary-used-percent"); got != "87" {
++			t.Fatalf("used-percent = %q, want the upstream's 87", got)
++		}
++		if header.Get("x-codex-primary-reset-at") != "" {
++			t.Fatalf("our headers were mixed into the upstream's: %v", header)
++		}
++	})
++
++	t.Run("other errors get no codex headers", func(t *testing.T) {
++		for _, err := range []error{
++			errors.New(`{"error":{"type":"rate_limit_error"}}`),
++			errors.New("upstream timeout"),
++			errors.New(`{"error":{"type":"usage_limit_reached"}}`),
++		} {
++			header := writeError(t, err, nil)
++			for key := range header {
++				if len(key) > 7 && key[:7] == "X-Codex" {
++					t.Fatalf("%q: unexpected header %s", err, key)
++				}
++			}
++		}
++	})
++}
+diff --git a/sdk/api/handlers/fork_unknown_claude_test.go b/sdk/api/handlers/fork_unknown_claude_test.go
+new file mode 100644
+index 00000000..f60acb62
+--- /dev/null
++++ b/sdk/api/handlers/fork_unknown_claude_test.go
+@@ -0,0 +1,31 @@
++package handlers
++
++import (
++	"reflect"
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
++)
++
++func TestGetRequestDetails_UnregisteredClaudeModelRoutesToClaude(t *testing.T) {
++	modelRegistry := registry.GetGlobalRegistry()
++	modelRegistry.RegisterClient("test-unknown-claude-owner", "claude", []*registry.ModelInfo{{ID: "claude-known-1"}})
++	t.Cleanup(func() { modelRegistry.UnregisterClient("test-unknown-claude-owner") })
++
++	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
++
++	providers, model, errMsg := handler.getRequestDetails("claude-future-9(8192)")
++	if errMsg != nil {
++		t.Fatalf("getRequestDetails() error = %v, want routed to claude", errMsg)
++	}
++	if !reflect.DeepEqual(providers, []string{"claude"}) || model != "claude-future-9(8192)" {
++		t.Fatalf("getRequestDetails() = %v, %q, want [claude], claude-future-9(8192)", providers, model)
++	}
++
++	// Names that are not claude-* still fail as before.
++	if _, _, errMsg = handler.getRequestDetails("gpt-future-9"); errMsg == nil {
++		t.Fatal("getRequestDetails() accepted an unknown non-claude model")
++	}
++}
+diff --git a/sdk/api/handlers/handlers_errors.go b/sdk/api/handlers/handlers_errors.go
+index 1f3fbcf2..32f51d98 100644
+--- a/sdk/api/handlers/handlers_errors.go
++++ b/sdk/api/handlers/handlers_errors.go
+@@ -127,6 +127,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
+ 		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
+ 			c.Writer.Header().Add("Retry-After", value)
+ 		}
++		writeCodexLimitHeaders(c, msg.Error)
+ 	}
+ 	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
+ 		for key, values := range msg.Addon {
+diff --git a/sdk/api/handlers/handlers_routing.go b/sdk/api/handlers/handlers_routing.go
+index 25d8fdad..70712106 100644
+--- a/sdk/api/handlers/handlers_routing.go
++++ b/sdk/api/handlers/handlers_routing.go
+@@ -11,6 +11,7 @@ import (
+ 
+ 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+ 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+@@ -201,6 +202,10 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
+ 
+ 	providers = RegisteredModelProviders(resolvedModelName, baseModel)
+ 
++	if len(providers) == 0 && registry.GetGlobalRegistry().IsUnregisteredClaudeModel(baseModel) {
++		providers = []string{"claude"}
++	}
++
+ 	if len(providers) == 0 {
+ 		// The client asked for a model this proxy cannot route. Report it as a request
+ 		// error so streaming clients receive an actionable message instead of a
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index a3284514..29dde961 100644
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -1488,6 +1488,9 @@ func (m *Manager) authSupportsRouteModel(registryRef *registry.ModelRegistry, au
+ 	if registryRef.ClientSupportsModel(auth.ID, routeKey) {
+ 		return true
+ 	}
++	if unregisteredClaudeRoute(registryRef, auth.Provider, routeKey) {
++		return true
++	}
+ 	selectionKey := m.selectionModelKeyForAuth(auth, routeModel)
+ 	return selectionKey != "" && !sameCanonicalModelKey(selectionKey, routeKey) && registryRef.ClientSupportsModel(auth.ID, selectionKey)
+ }
+diff --git a/sdk/cliproxy/auth/fork_unknown_claude.go b/sdk/cliproxy/auth/fork_unknown_claude.go
+new file mode 100644
+index 00000000..cbcee31c
+--- /dev/null
++++ b/sdk/cliproxy/auth/fork_unknown_claude.go
+@@ -0,0 +1,17 @@
++package auth
++
++import (
++	"strings"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++)
++
++// unregisteredClaudeRoute reports whether a Claude credential should serve modelKey even though
++// it is not in the credential's model list: the model is a claude-* name that no credential
++// registers, so every Claude credential gets it.
++func unregisteredClaudeRoute(registryRef *registry.ModelRegistry, provider, modelKey string) bool {
++	if registryRef == nil || !strings.EqualFold(strings.TrimSpace(provider), "claude") {
++		return false
++	}
++	return registryRef.IsUnregisteredClaudeModel(modelKey)
++}
+diff --git a/sdk/cliproxy/auth/fork_unknown_claude_test.go b/sdk/cliproxy/auth/fork_unknown_claude_test.go
+new file mode 100644
+index 00000000..21b7ed44
+--- /dev/null
++++ b/sdk/cliproxy/auth/fork_unknown_claude_test.go
+@@ -0,0 +1,75 @@
++package auth
++
++import (
++	"context"
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func TestScheduler_UnregisteredClaudeModelRoutesToEveryClaudeCredential(t *testing.T) {
++	ctx := context.Background()
++	manager := NewManager(nil, &RoundRobinSelector{}, nil)
++	for _, auth := range []*Auth{
++		{ID: "fork-claude-a", Provider: "claude"},
++		{ID: "fork-claude-b", Provider: "claude"},
++	} {
++		if _, err := manager.Register(ctx, auth); err != nil {
++			t.Fatalf("register %s: %v", auth.ID, err)
++		}
++	}
++	// The credentials only list an older model; the new one is in nobody's catalog.
++	registerSchedulerModels(t, "claude", "claude-old-1", "fork-claude-a", "fork-claude-b")
++	manager.RefreshSchedulerEntry("fork-claude-a")
++	manager.RefreshSchedulerEntry("fork-claude-b")
++
++	seen := map[string]bool{}
++	for range 4 {
++		got, err := manager.scheduler.pickSingle(ctx, "claude", "claude-future-9", cliproxyexecutor.Options{}, nil)
++		if err != nil {
++			t.Fatalf("pickSingle() error = %v", err)
++		}
++		seen[got.ID] = true
++	}
++	if !seen["fork-claude-a"] || !seen["fork-claude-b"] {
++		t.Fatalf("round robin used %v, want both Claude credentials", seen)
++	}
++}
++
++func TestUnregisteredClaudeRoute_KeepsRegisteredModelsAndOtherProviders(t *testing.T) {
++	reg := registry.GetGlobalRegistry()
++	reg.RegisterClient("fork-claude-owner", "claude", []*registry.ModelInfo{{ID: "claude-known-1"}})
++	reg.RegisterClient("fork-codex-owner", "codex", []*registry.ModelInfo{{ID: "gpt-known-1"}})
++	t.Cleanup(func() {
++		reg.UnregisterClient("fork-claude-owner")
++		reg.UnregisterClient("fork-codex-owner")
++	})
++
++	cases := []struct {
++		name     string
++		provider string
++		model    string
++		want     bool
++	}{
++		{"unknown claude model on claude credential", "claude", "claude-future-9", true},
++		{"case does not matter", "Claude", "Claude-Future-9", true},
++		{"registered claude model keeps upstream routing", "claude", "claude-known-1", false},
++		{"unknown claude model never goes to codex", "codex", "claude-future-9", false},
++		{"non-claude names are untouched", "claude", "gpt-future-9", false},
++	}
++	for _, tc := range cases {
++		if got := unregisteredClaudeRoute(reg, tc.provider, tc.model); got != tc.want {
++			t.Errorf("%s: unregisteredClaudeRoute(%q, %q) = %v, want %v", tc.name, tc.provider, tc.model, got, tc.want)
++		}
++	}
++
++	manager := NewManager(nil, &RoundRobinSelector{}, nil)
++	claude := &Auth{ID: "fork-claude-other", Provider: "claude"}
++	if !manager.authSupportsRouteModel(reg, claude, "claude-future-9") {
++		t.Error("authSupportsRouteModel() = false for an unregistered claude model on a Claude credential")
++	}
++	if manager.authSupportsRouteModel(reg, claude, "claude-known-1") {
++		t.Error("authSupportsRouteModel() = true for a model another credential registers")
++	}
++}
+diff --git a/sdk/cliproxy/auth/fork_usage_limit.go b/sdk/cliproxy/auth/fork_usage_limit.go
+new file mode 100644
+index 00000000..039b2c96
+--- /dev/null
++++ b/sdk/cliproxy/auth/fork_usage_limit.go
+@@ -0,0 +1,37 @@
++package auth
++
++import (
++	"math"
++	"strings"
++	"time"
++)
++
++// UsageLimitReachedType is the error type Codex emits, and stops retrying on, when a plan's
++// usage is used up.
++const UsageLimitReachedType = "usage_limit_reached"
++
++// PlanLimitResetAt reports when the plan behind this cooldown comes back. It is set only when the
++// credentials are cooling because the latest upstream answer was Codex's usage_limit_reached,
++// as opposed to a short rate limit.
++func (e *modelCooldownError) PlanLimitResetAt() (time.Time, bool) {
++	if e == nil || e.cause == nil || !strings.Contains(strings.ToLower(e.cause.Error()), UsageLimitReachedType) {
++		return time.Time{}, false
++	}
++	at := e.at
++	if at.IsZero() {
++		at = time.Now()
++	}
++	return at.Add(e.resetIn), true
++}
++
++// addUsageLimitFields marks a plan-limit cooldown the way Codex's own error does: the type and a
++// reset time. Codex shows the reset and stops, where a bare cooldown error is retried.
++func addUsageLimitFields(body map[string]any, e *modelCooldownError) {
++	resetAt, ok := e.PlanLimitResetAt()
++	if !ok {
++		return
++	}
++	body["type"] = UsageLimitReachedType
++	body["resets_at"] = resetAt.Unix()
++	body["resets_in_seconds"] = max(0, int(math.Ceil(e.resetIn.Seconds())))
++}
+diff --git a/sdk/cliproxy/auth/fork_usage_limit_test.go b/sdk/cliproxy/auth/fork_usage_limit_test.go
+new file mode 100644
+index 00000000..bc34d330
+--- /dev/null
++++ b/sdk/cliproxy/auth/fork_usage_limit_test.go
+@@ -0,0 +1,63 @@
++package auth
++
++import (
++	"encoding/json"
++	"errors"
++	"testing"
++	"time"
++)
++
++func cooldownBody(t *testing.T, err error) map[string]any {
++	t.Helper()
++	var payload struct {
++		Error map[string]any `json:"error"`
++	}
++	if errUnmarshal := json.Unmarshal([]byte(err.Error()), &payload); errUnmarshal != nil {
++		t.Fatalf("cooldown error is not JSON: %v\n%s", errUnmarshal, err.Error())
++	}
++	return payload.Error
++}
++
++func TestModelCooldownError_UsageLimitCauseIsReportedLikeCodex(t *testing.T) {
++	cause := errors.New(`{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":7200}}`)
++	err := newModelCooldownErrorWithCause("gpt-5.5", "codex", 2*time.Hour, cause)
++
++	body := cooldownBody(t, err)
++	if body["type"] != UsageLimitReachedType {
++		t.Fatalf("type = %v, want %q", body["type"], UsageLimitReachedType)
++	}
++	if body["code"] != "model_cooldown" {
++		t.Fatalf("code = %v, want the existing model_cooldown code kept", body["code"])
++	}
++	resetsIn, _ := body["resets_in_seconds"].(float64)
++	resetsAt, _ := body["resets_at"].(float64)
++	if resetsIn != 7200 {
++		t.Fatalf("resets_in_seconds = %v, want 7200", body["resets_in_seconds"])
++	}
++	if want := float64(err.at.Add(2 * time.Hour).Unix()); resetsAt != want {
++		t.Fatalf("resets_at = %v, want %v", body["resets_at"], want)
++	}
++	if at, ok := err.PlanLimitResetAt(); !ok || at.Unix() != int64(resetsAt) {
++		t.Fatalf("PlanLimitResetAt() = %v, %v", at, ok)
++	}
++}
++
++func TestModelCooldownError_ShortRateLimitIsNotAPlanLimit(t *testing.T) {
++	for name, cause := range map[string]error{
++		"no cause":     nil,
++		"plain 429":    errors.New(`{"error":{"type":"rate_limit_error","message":"slow down"}}`),
++		"capacity 429": errors.New(`{"error":{"code":"model_at_capacity"}}`),
++	} {
++		err := newModelCooldownErrorWithCause("gpt-5.5", "codex", time.Minute, cause)
++		body := cooldownBody(t, err)
++		if _, has := body["type"]; has {
++			t.Errorf("%s: type = %v, want none", name, body["type"])
++		}
++		if _, has := body["resets_at"]; has {
++			t.Errorf("%s: resets_at present, want none", name)
++		}
++		if _, ok := err.PlanLimitResetAt(); ok {
++			t.Errorf("%s: PlanLimitResetAt() ok, want false", name)
++		}
++	}
++}
+diff --git a/sdk/cliproxy/auth/scheduler.go b/sdk/cliproxy/auth/scheduler.go
+index 5e101452..69c415a2 100644
+--- a/sdk/cliproxy/auth/scheduler.go
++++ b/sdk/cliproxy/auth/scheduler.go
+@@ -1331,6 +1331,9 @@ func (m *scheduledAuthMeta) supportsModel(modelKey string) bool {
+ 	if modelKey == "" {
+ 		return true
+ 	}
++	if m.auth != nil && unregisteredClaudeRoute(registry.GetGlobalRegistry(), m.auth.Provider, modelKey) {
++		return true
++	}
+ 	if len(m.supportedModelSet) == 0 {
+ 		return false
+ 	}
+diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
+index c739bbe4..4f9a084d 100644
+--- a/sdk/cliproxy/auth/selector.go
++++ b/sdk/cliproxy/auth/selector.go
+@@ -110,6 +110,7 @@ type modelCooldownError struct {
+ 	cause          error
+ 	claudeCooldown bool
+ 	claudeSignals  map[string]string
++	at             time.Time
+ }
+ 
+ // NewModelCooldownError creates an error representing model-level cooldown.
+@@ -136,6 +137,7 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
+ 		cause:          cause,
+ 		claudeCooldown: claudeCooldown,
+ 		claudeSignals:  maps.Clone(claudeSignals),
++		at:             time.Now(),
+ 	}
+ }
+ 
+@@ -190,6 +192,7 @@ func (e *modelCooldownError) Error() string {
+ 			errorBody["message"] = message
+ 		}
+ 	}
++	addUsageLimitFields(errorBody, e)
+ 	payload := map[string]any{"error": errorBody}
+ 	data, err := json.Marshal(payload)
+ 	if err != nil {
+diff --git a/sdk/cliproxy/auth/selector_soonest_reset.go b/sdk/cliproxy/auth/selector_soonest_reset.go
+new file mode 100644
+index 00000000..ecb70d91
+--- /dev/null
++++ b/sdk/cliproxy/auth/selector_soonest_reset.go
+@@ -0,0 +1,145 @@
++package auth
++
++import (
++	"context"
++	"sort"
++	"sync"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++// QuotaReading is the latest usage limit reading for one credential. A nil percentage means the
++// limit was not reported, and a zero reset time means its clock is not running.
++type QuotaReading struct {
++	WeeklyLeft      *float64
++	WeeklyResetAt   time.Time
++	FiveHourLeft    *float64
++	FiveHourResetAt time.Time
++	// CreditsLeft is a Codex credit balance. Credits pay for use past the plan's limits, so an
++	// account with credits left is never treated as empty.
++	CreditsLeft *float64
++	ObservedAt  time.Time
++}
++
++// QuotaReadings holds the latest reading per credential ID. It is safe for concurrent use.
++type QuotaReadings struct {
++	mu       sync.RWMutex
++	readings map[string]QuotaReading
++}
++
++// NewQuotaReadings creates an empty reading store.
++func NewQuotaReadings() *QuotaReadings {
++	return &QuotaReadings{readings: make(map[string]QuotaReading)}
++}
++
++var defaultQuotaReadings = NewQuotaReadings()
++
++// DefaultQuotaReadings returns the store shared by the quota collector and the router.
++func DefaultQuotaReadings() *QuotaReadings {
++	return defaultQuotaReadings
++}
++
++// Set stores the latest reading for a credential.
++func (r *QuotaReadings) Set(authID string, reading QuotaReading) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.readings[authID] = reading
++}
++
++// Get returns the latest reading for a credential.
++func (r *QuotaReadings) Get(authID string) (QuotaReading, bool) {
++	r.mu.RLock()
++	defer r.mu.RUnlock()
++	reading, ok := r.readings[authID]
++	return reading, ok
++}
++
++// Retain drops readings for credentials that no longer exist.
++func (r *QuotaReadings) Retain(authIDs map[string]struct{}) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for id := range r.readings {
++		if _, keep := authIDs[id]; !keep {
++			delete(r.readings, id)
++		}
++	}
++}
++
++// SoonestResetSelector spends the credential whose weekly limit resets soonest, because anything
++// left on it at that moment is lost. Credentials with no running weekly clock go last, since
++// using one starts a new seven-day countdown.
++type SoonestResetSelector struct {
++	// Readings overrides the shared store. Tests set it.
++	Readings *QuotaReadings
++}
++
++// Pick implements Selector.
++func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
++	_ = opts
++	now := time.Now()
++	available, err := getSelectorAvailableAuths(ctx, auths, provider, model, now)
++	if err != nil {
++		return nil, err
++	}
++	available = preferCodexWebsocketAuths(ctx, provider, available)
++	readings := s.Readings
++	if readings == nil {
++		readings = defaultQuotaReadings
++	}
++	return orderBySoonestReset(available, readings, now)[0], nil
++}
++
++// orderBySoonestReset sorts credentials into pick order. Credentials read as empty sort after all
++// others instead of being removed, because a stale reading must never block every credential.
++func orderBySoonestReset(auths []*Auth, readings *QuotaReadings, now time.Time) []*Auth {
++	type ranked struct {
++		auth    *Auth
++		empty   bool
++		resetAt time.Time
++	}
++	ranks := make([]ranked, 0, len(auths))
++	for _, auth := range auths {
++		rank := ranked{auth: auth}
++		if reading, ok := readings.Get(auth.ID); ok {
++			rank.empty = reading.isEmpty(now)
++			if reading.WeeklyResetAt.After(now) {
++				rank.resetAt = reading.WeeklyResetAt
++			}
++		}
++		ranks = append(ranks, rank)
++	}
++	sort.SliceStable(ranks, func(i, j int) bool {
++		a, b := ranks[i], ranks[j]
++		if a.empty != b.empty {
++			return b.empty
++		}
++		if a.resetAt.IsZero() != b.resetAt.IsZero() {
++			return b.resetAt.IsZero()
++		}
++		if !a.resetAt.Equal(b.resetAt) {
++			return a.resetAt.Before(b.resetAt)
++		}
++		return a.auth.ID < b.auth.ID
++	})
++	ordered := make([]*Auth, len(ranks))
++	for i, rank := range ranks {
++		ordered[i] = rank.auth
++	}
++	return ordered
++}
++
++// isEmpty reports whether a limit is used up and has not reset since the reading.
++func (r QuotaReading) isEmpty(now time.Time) bool {
++	if r.CreditsLeft != nil && *r.CreditsLeft > 0 {
++		return false
++	}
++	return limitEmpty(r.WeeklyLeft, r.WeeklyResetAt, now) || limitEmpty(r.FiveHourLeft, r.FiveHourResetAt, now)
++}
++
++func limitEmpty(left *float64, resetAt time.Time, now time.Time) bool {
++	if left == nil || *left > 0 {
++		return false
++	}
++	return resetAt.IsZero() || resetAt.After(now)
++}
+diff --git a/sdk/cliproxy/auth/selector_soonest_reset_test.go b/sdk/cliproxy/auth/selector_soonest_reset_test.go
+new file mode 100644
+index 00000000..b75dd269
+--- /dev/null
++++ b/sdk/cliproxy/auth/selector_soonest_reset_test.go
+@@ -0,0 +1,205 @@
++package auth
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func percent(value float64) *float64 { return &value }
++
++func TestOrderBySoonestReset(t *testing.T) {
++	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
++	hours := func(n int) time.Time { return now.Add(time.Duration(n) * time.Hour) }
++
++	tests := []struct {
++		name     string
++		readings map[string]QuotaReading
++		want     []string
++	}{
++		{
++			name: "soonest weekly reset goes first even with less left",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(90), WeeklyResetAt: hours(100)},
++				"b": {WeeklyLeft: percent(5), WeeklyResetAt: hours(2)},
++			},
++			want: []string{"b", "a"},
++		},
++		{
++			name: "untouched and unread accounts go last",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(100)},
++				"c": {WeeklyLeft: percent(50), WeeklyResetAt: hours(150)},
++			},
++			want: []string{"c", "a", "b"},
++		},
++		{
++			name: "a passed reset counts as untouched and no longer empty",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(0), WeeklyResetAt: hours(-1)},
++				"b": {WeeklyLeft: percent(50), WeeklyResetAt: hours(20)},
++			},
++			want: []string{"b", "a"},
++		},
++		{
++			name: "an empty weekly limit sorts behind later resets",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(0), WeeklyResetAt: hours(1)},
++				"b": {WeeklyLeft: percent(50), WeeklyResetAt: hours(20)},
++			},
++			want: []string{"b", "a"},
++		},
++		{
++			name: "an empty five hour limit moves to the next account until it resets",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(40), WeeklyResetAt: hours(1), FiveHourLeft: percent(0), FiveHourResetAt: hours(3)},
++				"b": {WeeklyLeft: percent(50), WeeklyResetAt: hours(20), FiveHourLeft: percent(70), FiveHourResetAt: hours(3)},
++			},
++			want: []string{"b", "a"},
++		},
++		{
++			name: "a passed five hour reset restores the account",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(40), WeeklyResetAt: hours(1), FiveHourLeft: percent(0), FiveHourResetAt: hours(-1)},
++				"b": {WeeklyLeft: percent(50), WeeklyResetAt: hours(20)},
++			},
++			want: []string{"a", "b"},
++		},
++		{
++			name: "every account empty still returns all of them",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(0), WeeklyResetAt: hours(9)},
++				"b": {WeeklyLeft: percent(0), WeeklyResetAt: hours(3)},
++			},
++			want: []string{"b", "a"},
++		},
++		{
++			name: "credits keep an account with used-up limits in line",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(0), WeeklyResetAt: hours(1), CreditsLeft: percent(40)},
++				"b": {WeeklyLeft: percent(50), WeeklyResetAt: hours(20)},
++			},
++			want: []string{"a", "b"},
++		},
++		{
++			name: "no credits left is empty",
++			readings: map[string]QuotaReading{
++				"a": {WeeklyLeft: percent(0), WeeklyResetAt: hours(1), CreditsLeft: percent(0)},
++				"b": {WeeklyLeft: percent(50), WeeklyResetAt: hours(20)},
++			},
++			want: []string{"b", "a"},
++		},
++		{
++			name:     "no readings falls back to a stable ID order",
++			readings: map[string]QuotaReading{},
++			want:     []string{"a", "b"},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			store := NewQuotaReadings()
++			for id, reading := range tt.readings {
++				store.Set(id, reading)
++			}
++			auths := make([]*Auth, 0, len(tt.want))
++			for i := len(tt.want) - 1; i >= 0; i-- {
++				auths = append(auths, &Auth{ID: tt.want[i]})
++			}
++			got := orderBySoonestReset(auths, store, now)
++			for i := range tt.want {
++				if got[i].ID != tt.want[i] {
++					t.Fatalf("position %d = %s, want order %v", i, got[i].ID, tt.want)
++				}
++			}
++		})
++	}
++}
++
++func soonAndLateReadings() *QuotaReadings {
++	store := NewQuotaReadings()
++	store.Set("late", QuotaReading{WeeklyLeft: percent(90), WeeklyResetAt: time.Now().Add(100 * time.Hour)})
++	store.Set("soon", QuotaReading{WeeklyLeft: percent(20), WeeklyResetAt: time.Now().Add(2 * time.Hour)})
++	return store
++}
++
++func TestSoonestResetSelectorPick(t *testing.T) {
++	selector := &SoonestResetSelector{Readings: soonAndLateReadings()}
++
++	got, err := selector.Pick(context.Background(), "claude", "", cliproxyexecutor.Options{}, []*Auth{{ID: "late"}, {ID: "soon"}})
++	if err != nil {
++		t.Fatalf("Pick: %v", err)
++	}
++	if got.ID != "soon" {
++		t.Fatalf("picked %q, want soon", got.ID)
++	}
++}
++
++func TestSoonestResetSelectorStaysBehindHigherPriority(t *testing.T) {
++	selector := &SoonestResetSelector{Readings: soonAndLateReadings()}
++	auths := []*Auth{
++		{ID: "soon", Attributes: map[string]string{"priority": "0"}},
++		{ID: "late", Attributes: map[string]string{"priority": "10"}},
++	}
++
++	got, err := selector.Pick(context.Background(), "claude", "", cliproxyexecutor.Options{}, auths)
++	if err != nil {
++		t.Fatalf("Pick: %v", err)
++	}
++	if got.ID != "late" {
++		t.Fatalf("picked %q, want the higher priority account", got.ID)
++	}
++}
++
++func TestSoonestResetSelectorThroughSessionAffinity(t *testing.T) {
++	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++		Fallback: &SoonestResetSelector{Readings: soonAndLateReadings()},
++		TTL:      time.Hour,
++	})
++
++	got, err := selector.Pick(context.Background(), "claude", "", cliproxyexecutor.Options{}, []*Auth{{ID: "late"}, {ID: "soon"}})
++	if err != nil {
++		t.Fatalf("Pick: %v", err)
++	}
++	if got.ID != "soon" {
++		t.Fatalf("picked %q, want soon", got.ID)
++	}
++}
++
++// Runs through the manager's real selection path, with and without session affinity.
++func TestManagerSelectAuthUsesSoonestReset(t *testing.T) {
++	const model = "soonest-reset-test-model"
++	selectors := map[string]Selector{
++		"plain": &SoonestResetSelector{Readings: soonAndLateReadings()},
++		"session affinity": NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++			Fallback: &SoonestResetSelector{Readings: soonAndLateReadings()},
++			TTL:      time.Hour,
++			RebindOn: SessionAffinityRebindOnQuota,
++		}),
++	}
++	for name, selector := range selectors {
++		t.Run(name, func(t *testing.T) {
++			manager := NewManager(nil, selector, nil)
++			manager.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
++			reg := registry.GetGlobalRegistry()
++			for _, id := range []string{"late", "soon"} {
++				if _, err := manager.Register(WithSkipPersist(context.Background()), &Auth{ID: id, Provider: "claude"}); err != nil {
++					t.Fatalf("register: %v", err)
++				}
++				reg.RegisterClient(id, "claude", []*registry.ModelInfo{{ID: model}})
++				t.Cleanup(func() { reg.UnregisterClient(id) })
++				manager.RefreshSchedulerEntry(id)
++			}
++			got, err := manager.SelectAuth(context.Background(), "claude", model, cliproxyexecutor.Options{})
++			if err != nil {
++				t.Fatalf("SelectAuth: %v", err)
++			}
++			if got.ID != "soon" {
++				t.Fatalf("selected %q, want soon", got.ID)
++			}
++		})
++	}
++}
+diff --git a/sdk/cliproxy/service_config.go b/sdk/cliproxy/service_config.go
+index 880f2603..1bac5f65 100644
+--- a/sdk/cliproxy/service_config.go
++++ b/sdk/cliproxy/service_config.go
+@@ -79,6 +79,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
+ 		state.strategy = "weighted-round-robin"
+ 	case "fill-first", "fillfirst", "ff":
+ 		state.strategy = "fill-first"
++	case "soonest-reset", "soonestreset", "sr":
++		state.strategy = "soonest-reset"
+ 	}
+ 	state.sessionAffinity = cfg.Routing.SessionAffinity
+ 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
+@@ -118,6 +120,8 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
+ 		}
+ 	case "fill-first":
+ 		selector = &coreauth.FillFirstSelector{}
++	case "soonest-reset":
++		selector = &coreauth.SoonestResetSelector{}
+ 	default:
+ 		selector = &coreauth.RoundRobinSelector{}
+ 	}
+diff --git a/sdk/cliproxy/service_lifecycle.go b/sdk/cliproxy/service_lifecycle.go
+index 35628cd9..95cff04e 100644
+--- a/sdk/cliproxy/service_lifecycle.go
++++ b/sdk/cliproxy/service_lifecycle.go
+@@ -104,6 +104,7 @@ func (s *Service) Run(ctx context.Context) error {
+ 		interval := 15 * time.Minute
+ 		s.coreManager.StartAutoRefresh(ctx, interval)
+ 		log.Infof("core auth auto-refresh started (interval=%s)", interval)
++		s.startQuotaWatch(ctx)
+ 	}
+ 
+ 	if !homeEnabled {
+diff --git a/sdk/cliproxy/service_quotawatch.go b/sdk/cliproxy/service_quotawatch.go
+new file mode 100644
+index 00000000..5a04a3ec
+--- /dev/null
++++ b/sdk/cliproxy/service_quotawatch.go
+@@ -0,0 +1,32 @@
++package cliproxy
++
++import (
++	"context"
++	"strings"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/quotawatch"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	log "github.com/sirupsen/logrus"
++)
++
++// startQuotaWatch runs the background usage collector for the life of ctx.
++func (s *Service) startQuotaWatch(ctx context.Context) {
++	if strings.TrimSpace(s.configPath) == "" {
++		return
++	}
++	watcher := quotawatch.New(quotawatch.Options{
++		Manager:     s.coreManager,
++		Readings:    coreauth.DefaultQuotaReadings(),
++		HistoryPath: quotawatch.HistoryPath(s.configPath),
++		ProxyURL: func() string {
++			s.cfgMu.RLock()
++			defer s.cfgMu.RUnlock()
++			if s.cfg == nil {
++				return ""
++			}
++			return s.cfg.ProxyURL
++		},
++	})
++	go watcher.Run(ctx)
++	log.Infof("quota collector started (interval=%s)", quotawatch.Interval)
++}

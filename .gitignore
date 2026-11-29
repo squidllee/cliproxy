@@ -1,0 +1,11 @@
+# Everything below is per-user runtime state. Never commit it.
+config.yaml
+config.yaml.bak-*
+.secrets/
+auth/
+logs/
+bin/
+static/
+data/
+build/
+*.log

@@ -1,0 +1,10 @@
+# Merge into ~/.codex/config.toml (or $CODEX_HOME/config.toml). Back the file up first.
+model_provider = "cliproxy"
+
+[model_providers.cliproxy]
+name = "CLIProxyAPI"
+base_url = "http://127.0.0.1:8317/v1"
+wire_api = "responses"
+requires_openai_auth = true
+supports_websockets = true
+experimental_bearer_token = "<contents of .secrets/client-key.txt>"
