@@ -11324,9 +11324,18 @@ index 053737d1..134db6ab 100644
  
  /* ---------- 工作区（tabs + 网格 + 分页） ---------- */
 diff --git a/src/features/quota/QuotaPage.tsx b/src/features/quota/QuotaPage.tsx
-index d7168ac1..6e69c616 100644
+index d7168ac1..8a754186 100644
 --- a/src/features/quota/QuotaPage.tsx
 +++ b/src/features/quota/QuotaPage.tsx
+@@ -2,7 +2,7 @@
+  * 额度查询页：提供商 tabs + 统一卡网格。
+  *
+  * 保留的行为契约（重设计不改）：
+- * - 现有提供商保持点击加载；Devin 首次可见时主动查询一次，不轮询；
++ * - 现有提供商保持点击加载；Devin 首次可见时主动查询一次；池图表（Claude/Codex/Devin）每 5 分钟刷新；
+  * - cacheGeneration 会话隔离 + request-id 去重（见 useQuotaBatchLoader）；
+  * - 文件列表变化后按 provider 剪枝额度缓存（已删文件不残留）；
+  * - useHeaderRefresh 单槽位：本页唯一注册者，全局刷新 = 重取文件列表。
 @@ -15,17 +15,18 @@ import { Button } from '@/components/ui/Button';
  import { EmptyState } from '@/components/ui/EmptyState';
  import { IconSearch, IconX } from '@/components/ui/icons';
@@ -13881,10 +13890,10 @@ index 00000000..7d2d5a4a
 +}
 diff --git a/src/features/quota/pool/PoolBars.module.scss b/src/features/quota/pool/PoolBars.module.scss
 new file mode 100644
-index 00000000..102ccb0b
+index 00000000..dd02dcf0
 --- /dev/null
 +++ b/src/features/quota/pool/PoolBars.module.scss
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,181 @@
 +.bars {
 +  display: flex;
 +  flex-direction: column;
@@ -13954,6 +13963,18 @@ index 00000000..102ccb0b
 +  display: flex;
 +  gap: 6px;
 +  min-width: 0;
++}
++
++.segment[data-provider='claude'] {
++  --pool-line: var(--pool-claude);
++}
++
++.segment[data-provider='codex'] {
++  --pool-line: var(--pool-codex);
++}
++
++.segment[data-provider='devin'] {
++  --pool-line: var(--pool-devin);
 +}
 +
 +.segment {
@@ -14056,10 +14077,10 @@ index 00000000..102ccb0b
 +}
 diff --git a/src/features/quota/pool/PoolBars.tsx b/src/features/quota/pool/PoolBars.tsx
 new file mode 100644
-index 00000000..b7bec6f1
+index 00000000..297c53df
 --- /dev/null
 +++ b/src/features/quota/pool/PoolBars.tsx
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,150 @@
 +import type { CSSProperties } from 'react';
 +import { useTranslation } from 'react-i18next';
 +import { IconRefreshCw } from '@/components/ui/icons';
@@ -14077,9 +14098,21 @@ index 00000000..b7bec6f1
 +export interface PoolBarsProps {
 +  accounts: PoolAccount[];
 +  nowMs: number;
++  /** What the short window is called: Session, Daily (Devin), or both when mixed. */
++  sessionLabel?: 'session' | 'daily' | 'short';
++  /** Colour each segment by its own provider, for bars that hold several providers. */
++  tinted?: boolean;
 +}
 +
-+function Segment({ segment, nowMs }: { segment: PoolBarSegment; nowMs: number }) {
++function Segment({
++  segment,
++  nowMs,
++  tinted,
++}: {
++  segment: PoolBarSegment;
++  nowMs: number;
++  tinted?: boolean;
++}) {
 +  const { t } = useTranslation();
 +  const left = Math.round(segment.left);
 +  const title = [
@@ -14091,7 +14124,11 @@ index 00000000..b7bec6f1
 +    .filter(Boolean)
 +    .join(' · ');
 +  return (
-+    <div className={styles.segment} title={title}>
++    <div
++      className={styles.segment}
++      title={title}
++      data-provider={tinted ? segment.provider : undefined}
++    >
 +      <span className={styles.hatch} style={HATCH} aria-hidden="true" />
 +      <span className={styles.fill} style={{ width: `${segment.left}%` }} aria-hidden="true" />
 +      {segment.timeLeft !== null && (
@@ -14158,7 +14195,7 @@ index 00000000..b7bec6f1
 + * Session (five-hour) and Weekly bars, one segment per account. The white tick marks how much
 + * of the window is still to run: fill reaching past it means that account is ahead of pace.
 + */
-+export function PoolBars({ accounts, nowMs }: PoolBarsProps) {
++export function PoolBars({ accounts, nowMs, sessionLabel = 'session', tinted }: PoolBarsProps) {
 +  const { t } = useTranslation();
 +  const rows = poolBarRows(accounts, nowMs);
 +  if (rows.length === 0) return null;
@@ -14168,7 +14205,9 @@ index 00000000..b7bec6f1
 +      {rows.map((row) => (
 +        <div key={row.window} className={styles.row}>
 +          <div className={styles.head}>
-+            <span className={styles.window}>{t(`quota_pool.bars_${row.window}`)}</span>
++            <span className={styles.window}>
++              {t(`quota_pool.bars_${row.window === 'session' ? sessionLabel : row.window}`)}
++            </span>
 +            <span className={styles.big}>
 +              <strong>{`${Math.round(row.left)}%`}</strong>
 +              <span>{t('quota_pool.left')}</span>
@@ -14184,7 +14223,7 @@ index 00000000..b7bec6f1
 +          </div>
 +          <div className={styles.track}>
 +            {row.segments.map((segment) => (
-+              <Segment key={segment.key} segment={segment} nowMs={nowMs} />
++              <Segment key={segment.key} segment={segment} nowMs={nowMs} tinted={tinted} />
 +            ))}
 +          </div>
 +        </div>
@@ -14194,10 +14233,10 @@ index 00000000..b7bec6f1
 +}
 diff --git a/src/features/quota/pool/PoolChart.tsx b/src/features/quota/pool/PoolChart.tsx
 new file mode 100644
-index 00000000..6c18f283
+index 00000000..066860dc
 --- /dev/null
 +++ b/src/features/quota/pool/PoolChart.tsx
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,409 @@
 +import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 +import { useTranslation } from 'react-i18next';
 +import {
@@ -14221,11 +14260,43 @@ index 00000000..6c18f283
 +/** Recorded history is drawn denser than the projection, so the two read apart at a glance. */
 +const RECORDED_LEVEL = 0.5;
 +const PROJECTED_LEVEL = 0.25;
++/** Several overlapping areas stay readable only when each is sparser. */
++const STACKED_RECORDED_LEVEL = 0.3;
++const STACKED_PROJECTED_LEVEL = 0.14;
 +/** The provider colour, dimmed so a big filled area stays background. */
 +const FILL_COLOR = 'color-mix(in oklab, var(--pool-line) 55%, transparent)';
 +
-+export interface PoolChartProps {
++/** One provider's line on the chart. */
++export interface PoolChartSeries {
 +  provider: PoolProvider;
++  /** Names the series in the tooltip and the empty marker when the chart holds several. */
++  label?: string;
++  recorded: PoolPoint[];
++  projected: PoolPoint[];
++  refills: PoolRefill[];
++  emptyAt: number | null;
++}
++
++interface SingleSeriesProps {
++  provider: PoolProvider;
++  recorded: PoolPoint[];
++  projected: PoolPoint[];
++  refills: PoolRefill[];
++  emptyAt: number | null;
++  series?: undefined;
++}
++
++interface MultiSeriesProps {
++  /** Every provider drawn over one shared axis, each in its own colour. */
++  series: PoolChartSeries[];
++  provider?: undefined;
++  recorded?: undefined;
++  projected?: undefined;
++  refills?: undefined;
++  emptyAt?: undefined;
++}
++
++export type PoolChartProps = (SingleSeriesProps | MultiSeriesProps) & {
 +  nowMs: number;
 +  startMs: number;
 +  endMs: number;
@@ -14234,13 +14305,9 @@ index 00000000..6c18f283
 +  yMax: number;
 +  /** Percent left, percent per hour, credits left, or credits per hour. */
 +  unit: 'left' | 'rate' | 'credits' | 'creditRate';
-+  recorded: PoolPoint[];
-+  projected: PoolPoint[];
-+  refills: PoolRefill[];
-+  emptyAt: number | null;
 +  locale: string;
 +  summary: string;
-+}
++};
 +
 +const pathFor = (points: { x: number; y: number }[]) =>
 +  points.map((point, index) => `${index === 0 ? 'M' : 'L'}${point.x} ${point.y}`).join('');
@@ -14256,8 +14323,17 @@ index 00000000..6c18f283
 +};
 +
 +export function PoolChart(props: PoolChartProps) {
-+  const { provider, nowMs, startMs, endMs, days, yMax, unit, recorded, projected, refills } = props;
-+  const { emptyAt, locale, summary } = props;
++  const { nowMs, startMs, endMs, days, yMax, unit, locale, summary } = props;
++  const { series, provider, recorded, projected, refills, emptyAt } = props;
++  const lines: PoolChartSeries[] = useMemo(
++    () =>
++      series ??
++      (provider
++        ? [{ provider, recorded, projected, refills, emptyAt }]
++        : ([] as PoolChartSeries[])),
++    [series, provider, recorded, projected, refills, emptyAt]
++  );
++  const stacked = lines.length > 1;
 +  const { t } = useTranslation();
 +  const fillId = useId();
 +  const clipId = useId();
@@ -14282,7 +14358,7 @@ index 00000000..6c18f283
 +    plotBottom - (Math.min(yMax, Math.max(0, value)) / yMax) * (plotBottom - PAD.top);
 +
 +  const toXY = (point: PoolPoint) => ({ x: x(point.t), y: y(point.pool) });
-+  const recordedRuns = useMemo(() => splitAtGaps(recorded), [recorded]);
++  const recordedRuns = useMemo(() => lines.map((line) => splitAtGaps(line.recorded)), [lines]);
 +
 +  const areaFor = (points: PoolPoint[]) => {
 +    if (points.length < 2) return '';
@@ -14292,25 +14368,38 @@ index 00000000..6c18f283
 +  };
 +
 +  const nowVisible = nowMs >= startMs && nowMs <= endMs;
-+  const series = (ms: number) => (ms <= nowMs ? recorded : projected);
-+  const hoverValue = hoverT === null ? null : valueAt(series(hoverT), hoverT);
-+  const nowValue = valueAt(projected, nowMs) ?? recorded[recorded.length - 1]?.pool ?? null;
++  const readAt = (line: PoolChartSeries, ms: number) =>
++    valueAt(ms <= nowMs ? line.recorded : line.projected, ms);
++  const hoverShown =
++    hoverT === null
++      ? []
++      : lines.flatMap((line) => {
++          const value = readAt(line, hoverT);
++          return value === null ? [] : [{ line, value }];
++        });
++  const nowValues = lines.map(
++    (line) =>
++      valueAt(line.projected, nowMs) ?? line.recorded[line.recorded.length - 1]?.pool ?? null
++  );
 +
 +  const labels = useMemo(() => {
-+    const kept: PoolRefill[] = [];
-+    refills.forEach((refill) => {
-+      if (refill.t < startMs || refill.t > endMs) return;
-+      const last = kept[kept.length - 1];
-+      if (!last || x(refill.t) - x(last.t) >= MIN_LABEL_GAP_PX) kept.push(refill);
-+    });
++    const kept: { refill: PoolRefill; line: PoolChartSeries }[] = [];
++    lines
++      .flatMap((line) => line.refills.map((refill) => ({ refill, line })))
++      .filter(({ refill }) => refill.t >= startMs && refill.t <= endMs)
++      .sort((a, b) => a.refill.t - b.refill.t)
++      .forEach((item) => {
++        const last = kept[kept.length - 1];
++        if (!last || x(item.refill.t) - x(last.refill.t) >= MIN_LABEL_GAP_PX) kept.push(item);
++      });
 +    return kept;
 +    // x only changes with width and range, which are both listed.
 +    // eslint-disable-next-line react-hooks/exhaustive-deps
-+  }, [refills, startMs, endMs, width]);
++  }, [lines, startMs, endMs, width]);
 +
 +  // Grouped refills span several points, so read the highest one to clear the whole jump.
-+  const levelAfter = (ms: number) =>
-+    [...recorded, ...projected]
++  const levelAfter = (line: PoolChartSeries, ms: number) =>
++    [...line.recorded, ...line.projected]
 +      .filter((point) => Math.abs(point.t - ms) <= REFILL_LABEL_REACH_MS)
 +      .reduce((highest, point) => Math.max(highest, point.pool), 0);
 +
@@ -14325,6 +14414,7 @@ index 00000000..6c18f283
 +  };
 +  const formatGain = (gain: number) =>
 +    unit === 'credits' ? `+${formatCredits(gain, locale)}` : `+${Math.round(gain)}%`;
++  const levelSuffix = isLevel ? ` ${t('quota_pool.left')}` : '';
 +
 +  const moveHover = (event: KeyboardEvent<HTMLDivElement>) => {
 +    if (event.key === 'Escape') {
@@ -14340,12 +14430,21 @@ index 00000000..6c18f283
 +  const tooltipLeft = hoverT === null ? 0 : Math.min(x(hoverT), plotRight);
 +  const tooltipFlips = tooltipLeft > width * 0.62;
 +  const midValue = yMax / 2;
++  const recordedLevel = stacked ? STACKED_RECORDED_LEVEL : RECORDED_LEVEL;
++  const projectedLevel = stacked ? STACKED_PROJECTED_LEVEL : PROJECTED_LEVEL;
++  const empties = isLevel
++    ? lines.flatMap((line) =>
++        line.emptyAt !== null && line.emptyAt >= startMs && line.emptyAt <= endMs
++          ? [{ line, at: line.emptyAt }]
++          : []
++      )
++    : [];
 +
 +  return (
 +    <div
 +      ref={frameRef}
 +      className={styles.chart}
-+      data-provider={provider}
++      data-provider={stacked ? undefined : lines[0]?.provider}
 +      tabIndex={0}
 +      role="img"
 +      aria-label={summary}
@@ -14404,35 +14503,45 @@ index 00000000..6c18f283
 +        })}
 +
 +        <g clipPath={`url(#${clipId})`}>
-+          {recordedRuns.map((run) => (
-+            <DitherArea
-+              key={run[0].t}
-+              id={`${fillId}-r${run[0].t}`}
-+              d={areaFor(run)}
-+              plot={plot}
-+              color={FILL_COLOR}
-+              level={RECORDED_LEVEL}
-+            />
++          {/* Every fill first, then every line, so no area hides another provider's line. */}
++          {lines.map((line, index) => (
++            <g key={line.provider} className={styles.series} data-provider={line.provider}>
++              {recordedRuns[index].map((run) => (
++                <DitherArea
++                  key={run[0].t}
++                  id={`${fillId}-${line.provider}-r${run[0].t}`}
++                  d={areaFor(run)}
++                  plot={plot}
++                  color={FILL_COLOR}
++                  level={recordedLevel}
++                />
++              ))}
++              <DitherArea
++                id={`${fillId}-${line.provider}-p`}
++                d={areaFor(line.projected)}
++                plot={plot}
++                color={FILL_COLOR}
++                level={projectedLevel}
++              />
++            </g>
 +          ))}
-+          <DitherArea
-+            id={`${fillId}-p`}
-+            d={areaFor(projected)}
-+            plot={plot}
-+            color={FILL_COLOR}
-+            level={PROJECTED_LEVEL}
-+          />
-+          {recordedRuns.map((run) => (
-+            <path key={run[0].t} className={styles.lineRecorded} d={pathFor(run.map(toXY))} />
++          {lines.map((line, index) => (
++            <g key={line.provider} className={styles.series} data-provider={line.provider}>
++              {recordedRuns[index].map((run) => (
++                <path key={run[0].t} className={styles.lineRecorded} d={pathFor(run.map(toXY))} />
++              ))}
++              <path className={styles.lineProjected} d={pathFor(line.projected.map(toXY))} />
++            </g>
 +          ))}
-+          <path className={styles.lineProjected} d={pathFor(projected.map(toXY))} />
 +        </g>
 +
-+        {labels.map((refill) => (
++        {labels.map(({ refill, line }) => (
 +          <text
-+            key={refill.t}
-+            className={styles.refill}
++            key={`${line.provider}-${refill.t}`}
++            className={stacked ? styles.refillTinted : styles.refill}
++            data-provider={line.provider}
 +            x={x(refill.t)}
-+            y={Math.max(PAD.top - 8, y(levelAfter(refill.t)) - 10)}
++            y={Math.max(PAD.top - 8, y(levelAfter(line, refill.t)) - 10)}
 +            textAnchor="middle"
 +          >
 +            {formatGain(refill.gain)}
@@ -14445,48 +14554,93 @@ index 00000000..6c18f283
 +            <text className={styles.axis} x={x(nowMs)} y={14} textAnchor="middle">
 +              {t('quota_pool.now')}
 +            </text>
-+            {nowValue !== null && (
-+              <circle className={styles.dot} cx={x(nowMs)} cy={y(nowValue)} r={4.5} />
-+            )}
++            {lines.map((line, index) => {
++              const value = nowValues[index];
++              return value === null ? null : (
++                <circle
++                  key={line.provider}
++                  className={`${styles.series} ${styles.dot}`}
++                  data-provider={line.provider}
++                  cx={x(nowMs)}
++                  cy={y(value)}
++                  r={4.5}
++                />
++              );
++            })}
 +          </>
 +        )}
 +
-+        {isLevel && emptyAt !== null && emptyAt >= startMs && emptyAt <= endMs && (
-+          <>
-+            <circle className={styles.emptyRing} cx={x(emptyAt)} cy={plotBottom} r={6} />
-+            <text
-+              className={styles.emptyLabel}
-+              x={x(emptyAt) + (x(emptyAt) > width * 0.75 ? -12 : 12)}
-+              y={plotBottom - 12}
-+              textAnchor={x(emptyAt) > width * 0.75 ? 'end' : 'start'}
-+            >
-+              {t('quota_pool.empty_at', { time: formatMoment(emptyAt) })}
-+            </text>
-+          </>
-+        )}
++        {empties.map(({ line, at }) => {
++          const flip = x(at) > width * 0.75;
++          return (
++            <g key={line.provider}>
++              <circle className={styles.emptyRing} cx={x(at)} cy={plotBottom} r={6} />
++              <text
++                className={styles.emptyLabel}
++                x={x(at) + (flip ? -12 : 12)}
++                y={plotBottom - 12}
++                textAnchor={flip ? 'end' : 'start'}
++              >
++                {stacked && line.label ? `${line.label} · ` : ''}
++                {t('quota_pool.empty_at', { time: formatMoment(at) })}
++              </text>
++            </g>
++          );
++        })}
 +
-+        {hoverT !== null && hoverValue !== null && (
++        {hoverT !== null && hoverShown.length > 0 && (
 +          <>
 +            <line
-+              className={styles.hoverLine}
++              className={stacked ? styles.hoverLineNeutral : styles.hoverLine}
 +              x1={x(hoverT)}
 +              x2={x(hoverT)}
 +              y1={PAD.top}
 +              y2={plotBottom}
 +            />
-+            <circle className={styles.dot} cx={x(hoverT)} cy={y(hoverValue)} r={4.5} />
++            {hoverShown.map(({ line, value }) => (
++              <circle
++                key={line.provider}
++                className={`${styles.series} ${styles.dot}`}
++                data-provider={line.provider}
++                cx={x(hoverT)}
++                cy={y(value)}
++                r={4.5}
++              />
++            ))}
 +          </>
 +        )}
 +      </svg>
 +
-+      {hoverT !== null && hoverValue !== null && (
++      {hoverT !== null && hoverShown.length > 0 && (
 +        <div
 +          className={styles.tooltip}
 +          style={tooltipFlips ? { right: width - tooltipLeft + 10 } : { left: tooltipLeft + 10 }}
 +        >
-+          {formatMoment(hoverT)} · {formatValue(hoverValue)}
-+          {isLevel ? ` ${t('quota_pool.left')}` : ''} ·{' '}
-+          {hoverT <= nowMs ? t('quota_pool.recorded') : t('quota_pool.projected')}
++          {stacked ? (
++            <>
++              <div>
++                {formatMoment(hoverT)} ·{' '}
++                {hoverT <= nowMs ? t('quota_pool.recorded') : t('quota_pool.projected')}
++              </div>
++              {hoverShown.map(({ line, value }) => (
++                <div
++                  key={line.provider}
++                  className={`${styles.series} ${styles.tooltipRow}`}
++                  data-provider={line.provider}
++                >
++                  <i className={styles.swatch} />
++                  <span>{line.label ?? line.provider}</span>
++                  <strong>{`${formatValue(value)}${levelSuffix}`}</strong>
++                </div>
++              ))}
++            </>
++          ) : (
++            <>
++              {formatMoment(hoverT)} · {formatValue(hoverShown[0].value)}
++              {levelSuffix} ·{' '}
++              {hoverT <= nowMs ? t('quota_pool.recorded') : t('quota_pool.projected')}
++            </>
++          )}
 +        </div>
 +      )}
 +    </div>
@@ -14996,10 +15150,10 @@ index 00000000..603a6841
 +}
 diff --git a/src/features/quota/pool/QuotaPool.module.scss b/src/features/quota/pool/QuotaPool.module.scss
 new file mode 100644
-index 00000000..249e74b3
+index 00000000..08d5783c
 --- /dev/null
 +++ b/src/features/quota/pool/QuotaPool.module.scss
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,636 @@
 +@use '../../../styles/mixins' as *;
 +
 +/* Pooled quota charts: one card per provider under a shared control row. */
@@ -15211,6 +15365,130 @@ index 00000000..249e74b3
 +  &[data-provider='codex'] {
 +    --pool-line: var(--pool-codex);
 +  }
++
++  &[data-provider='devin'] {
++    --pool-line: var(--pool-devin);
++  }
++}
++
++/* Anything drawn for one provider inside a panel that holds several. */
++.series,
++.providerCell,
++.refillTinted {
++  &[data-provider='claude'] {
++    --pool-line: var(--pool-claude);
++  }
++
++  &[data-provider='codex'] {
++    --pool-line: var(--pool-codex);
++  }
++
++  &[data-provider='devin'] {
++    --pool-line: var(--pool-devin);
++  }
++}
++
++.iconStack {
++  display: inline-flex;
++  align-items: center;
++
++  img + img {
++    margin-left: -5px;
++    box-shadow: 0 0 0 2px var(--bg-primary);
++  }
++}
++
++.providerGrid {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
++  gap: 10px;
++  margin-top: 14px;
++}
++
++.providerCell {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  min-width: 0;
++  padding: 12px 14px;
++  border-radius: 10px;
++  background: color-mix(in oklab, var(--pool-line) 6%, var(--bg-primary));
++  box-shadow:
++    inset 2px 0 0 var(--pool-line),
++    inset 0 0 0 1px color-mix(in oklab, var(--pool-line) 10%, transparent);
++}
++
++.providerHead {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  min-width: 0;
++
++  img {
++    width: 15px;
++    height: 15px;
++    border-radius: 3px;
++  }
++}
++
++.providerName {
++  color: var(--text-primary);
++  font-size: 13.5px;
++  font-weight: 500;
++}
++
++.providerState {
++  color: var(--text-tertiary);
++  font-size: 13px;
++  padding: 10px 0;
++}
++
++.totalCompact {
++  display: flex;
++  align-items: baseline;
++  gap: 6px;
++  color: var(--text-tertiary);
++  font-size: 12.5px;
++
++  strong {
++    color: var(--text-primary);
++    font-size: 28px;
++    font-weight: 500;
++    font-variant-numeric: tabular-nums;
++    letter-spacing: -0.03em;
++    line-height: 1.1;
++  }
++}
++
++.statsCompact {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, auto));
++  justify-content: start;
++  gap: 4px 20px;
++  margin: 0;
++
++  dt {
++    color: var(--text-tertiary);
++    font-size: 11.5px;
++  }
++
++  dd {
++    margin: 1px 0 0;
++    color: var(--text-primary);
++    font-size: 12.5px;
++    font-weight: 500;
++    font-variant-numeric: tabular-nums;
++    white-space: nowrap;
++  }
++}
++
++.swatch {
++  display: inline-block;
++  flex: none;
++  width: 8px;
++  height: 8px;
++  border-radius: 2px;
++  background: var(--pool-line);
 +}
 +
 +.panelTitle {
@@ -15372,6 +15650,12 @@ index 00000000..249e74b3
 +  stroke-dasharray: 5 4;
 +}
 +
++.refillTinted {
++  fill: var(--pool-line);
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++}
++
 +.refill {
 +  fill: var(--text-secondary);
 +  font-size: 12px;
@@ -15386,6 +15670,24 @@ index 00000000..249e74b3
 +.hoverLine {
 +  stroke: var(--pool-line);
 +  stroke-width: 1;
++}
++
++.hoverLineNeutral {
++  stroke: var(--text-quaternary);
++  stroke-width: 1;
++}
++
++.tooltipRow {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  margin-top: 3px;
++
++  strong {
++    margin-left: auto;
++    padding-left: 14px;
++    font-weight: 500;
++  }
 +}
 +
 +.dot {
@@ -15450,6 +15752,17 @@ index 00000000..249e74b3
 +  border-top-style: dashed;
 +}
 +
++.keyRecordedNeutral,
++.keyProjectedNeutral {
++  display: inline-block;
++  width: 16px;
++  border-top: 2px solid var(--text-tertiary);
++}
++
++.keyProjectedNeutral {
++  border-top-style: dashed;
++}
++
 +.legendNote {
 +  margin-left: auto;
 +}
@@ -15479,10 +15792,10 @@ index 00000000..249e74b3
 +}
 diff --git a/src/features/quota/pool/QuotaPoolSection.tsx b/src/features/quota/pool/QuotaPoolSection.tsx
 new file mode 100644
-index 00000000..35436a20
+index 00000000..2781f36a
 --- /dev/null
 +++ b/src/features/quota/pool/QuotaPoolSection.tsx
-@@ -0,0 +1,551 @@
+@@ -0,0 +1,829 @@
 +import { useEffect, useMemo, useState } from 'react';
 +import type { ReactNode } from 'react';
 +import { useTranslation } from 'react-i18next';
@@ -15490,7 +15803,7 @@ index 00000000..35436a20
 +import { useNow } from '@/hooks/useNow';
 +import { quotaHistoryApi, type ServerQuotaHistory } from '@/services/api/quotaHistory';
 +import { useConfigStore } from '@/stores/useConfigStore';
-+import type { ClaudeQuotaState, CodexQuotaState, ResolvedTheme } from '@/types';
++import type { ClaudeQuotaState, CodexQuotaState, DevinQuotaState, ResolvedTheme } from '@/types';
 +import { getQuotaCacheKey, getQuotaDisplayName } from '@/utils/quota/identity';
 +import type { QuotaFileEntry } from '../logic';
 +import type { QuotaTabId } from '../constants';
@@ -15522,6 +15835,7 @@ index 00000000..35436a20
 +  drainSeries,
 +  formatDuration,
 +  groupRefills,
++  isPoolProvider,
 +  niceMax,
 +  poolPercent,
 +  projectPool,
@@ -15529,9 +15843,12 @@ index 00000000..35436a20
 +  recordedSeries,
 +  viewRange,
 +  type PoolAccount,
++  type PoolPoint,
++  type PoolProjection,
 +  type PoolProvider,
++  type PoolRefill,
 +} from './model';
-+import { PoolChart } from './PoolChart';
++import { PoolChart, type PoolChartSeries } from './PoolChart';
 +import { PoolBars } from './PoolBars';
 +import { DitherNumber } from '@/components/ui/DitherNumber';
 +import { buildCreditAccount, formatCredits, type CreditAccount } from './credits';
@@ -15643,11 +15960,12 @@ index 00000000..35436a20
 +    () =>
 +      entries.flatMap((entry) => {
 +        const provider = entry.type;
-+        if (provider !== 'claude' && provider !== 'codex') return [];
++        if (!isPoolProvider(provider)) return [];
 +        const key = getQuotaCacheKey(entry.file);
 +        const name =
 +          entry.file.note?.trim() || entry.file.email?.trim() || getQuotaDisplayName(entry.file);
-+        const quota = quotaFor(entry) as ClaudeQuotaState | CodexQuotaState | undefined;
++        const quota = quotaFor(entry) as
++          ClaudeQuotaState | CodexQuotaState | DevinQuotaState | undefined;
 +        const credits =
 +          provider === 'codex'
 +            ? buildCreditAccount(key, name, quota as CodexQuotaState | undefined)
@@ -15779,13 +16097,482 @@ index 00000000..35436a20
 +    value: row.credits
 +      ? t('quota_pool.account_credits', { credits: formatCredits(row.credits.credits, locale) })
 +      : row.account
-+        ? t('quota_pool.account_left', {
-+            weekly: Math.round(row.account.leftPercent),
-+            fiveHour:
-+              row.account.fiveHourLeft === null ? '–' : `${Math.round(row.account.fiveHourLeft)}%`,
-+          })
++        ? t(
++            row.provider === 'devin' ? 'quota_pool.account_left_daily' : 'quota_pool.account_left',
++            {
++              weekly: Math.round(row.account.leftPercent),
++              fiveHour:
++                row.account.fiveHourLeft === null
++                  ? '–'
++                  : `${Math.round(row.account.fiveHourLeft)}%`,
++            }
++          )
 +        : t('quota_pool.account_unread'),
 +  }));
++
++  const routingFor = routingOrder;
++  const viewFor = (provider: PoolProvider): ProviderView => {
++    const own = rows.filter((row) => row.provider === provider);
++    const included = own.filter((row) => !prefs.excluded.includes(row.key));
++    const accounts = included.flatMap((row) => (row.account ? [row.account] : []));
++    const keys = included.map((row) => row.key);
++    const failed =
++      accounts.length === 0 &&
++      included.length > 0 &&
++      included.every((row) => row.status === 'error');
++    // Before the credential list arrives there are no rows at all: wait on the placeholder.
++    const pending = placeholder?.find((item) => item.provider === provider);
++    const waiting =
++      pending !== undefined || (accounts.length === 0 && included.length > 0 && !failed);
++    const measuredBurn = burnRatePerHour(history, keys, nowMs, prefs.burnHours);
++    const futureBurn = (measuredBurn ?? 0) * FUTURE_USAGE[prefs.future];
++    const horizonEnd = Math.max(range.endMs, nowMs + 14 * DAY_MS);
++    const lookahead = projectPool(accounts, nowMs, futureBurn, undefined, routingFor);
++    return {
++      provider,
++      label: getTypeLabel(t, provider),
++      icon: getAuthFileIcon(provider, resolvedTheme) ?? undefined,
++      own,
++      included,
++      accounts,
++      keys,
++      unread: included.length - accounts.length,
++      failed,
++      waiting,
++      failMessage: included.find((row) => row.error)?.error,
++      accountCount: pending?.accounts ?? included.length,
++      look: layoutHint.pools[provider] ?? DEFAULT_POOL_LOOK,
++      left: poolPercent(accounts),
++      capacity: accounts.length * 100,
++      measuredBurn,
++      futureBurn,
++      canProject: measuredBurn !== null || prefs.future === 'none',
++      projection: projectPool(accounts, nowMs, futureBurn, horizonEnd, routingFor),
++      lookahead,
++      series: recordedSeries(history, keys),
++      nextReset: groupRefills(lookahead.refills)[0] ?? null,
++      firstEmptyName: own.find((row) => row.key === lookahead.firstEmpty?.key)?.name ?? '',
++      credits: included.flatMap((row) => (row.credits ? [row.credits] : [])),
++    };
++  };
++
++  const isDrain = prefs.mode === 'drain';
++  const noticeFor = (view: ProviderView) => !codexResets.settled && view.look.notice;
++  const noteFor = (measured: boolean) =>
++    !measured
++      ? t('quota_pool.note_collecting')
++      : t(serverHistory ? 'quota_pool.note_collector' : 'quota_pool.note_browser');
++
++  const creditsPanel = (view: ProviderView) => (
++    <CreditsPanel
++      key={`${view.provider}-credits`}
++      label={view.label}
++      icon={view.icon}
++      includedCount={view.included.length}
++      accounts={view.credits}
++      history={creditHistory}
++      prefs={prefs}
++      range={range}
++      nowMs={nowMs}
++      locale={locale}
++      fromCollector={serverHistory !== null}
++      resets={codexResets.resets}
++      noticePending={noticeFor(view)}
++    />
++  );
++
++  const stats = (view: ProviderView, compact = false) => (
++    <dl className={compact ? styles.statsCompact : styles.stats}>
++      <div>
++        <dt>{t('quota_pool.pool_empty')}</dt>
++        <dd>
++          {!view.canProject || view.accounts.length === 0 ? (
++            <span className={styles.muted}>–</span>
++          ) : view.lookahead.poolEmptyAt !== null ? (
++            formatMoment(view.lookahead.poolEmptyAt)
++          ) : (
++            <span className={styles.muted}>
++              {t('quota_pool.not_by', { date: formatDay(view.lookahead.horizonMs) })}
++            </span>
++          )}
++        </dd>
++      </div>
++      {!compact && (
++        <div>
++          <dt>{t('quota_pool.first_empty')}</dt>
++          <dd>
++            {view.canProject && view.lookahead.firstEmpty ? (
++              <>
++                <span className={styles.statName} data-sensitive title={view.firstEmptyName}>
++                  {view.firstEmptyName}
++                </span>{' '}
++                {view.lookahead.firstEmpty.t <= nowMs
++                  ? t('quota_pool.empty_now')
++                  : t('quota_pool.in', {
++                      time: formatDuration(view.lookahead.firstEmpty.t - nowMs),
++                    })}
++              </>
++            ) : (
++              <span className={styles.muted}>–</span>
++            )}
++          </dd>
++        </div>
++      )}
++      <div>
++        <dt>{t('quota_pool.next_reset')}</dt>
++        <dd>
++          {view.nextReset ? (
++            <>
++              {`+${Math.round(compact ? view.nextReset.gain / Math.max(1, view.accounts.length) : view.nextReset.gain)}%`}{' '}
++              <span className={styles.statTime}>{formatMoment(view.nextReset.t)}</span>
++            </>
++          ) : (
++            <span className={styles.muted}>–</span>
++          )}
++        </dd>
++      </div>
++      <div>
++        <dt>{t('quota_pool.burn_last', { hours: prefs.burnHours })}</dt>
++        <dd>
++          {view.measuredBurn === null ? (
++            <span className={styles.muted}>–</span>
++          ) : (
++            `${(compact ? view.measuredBurn / Math.max(1, view.accounts.length) : view.measuredBurn).toFixed(1)}%/h`
++          )}
++        </dd>
++      </div>
++    </dl>
++  );
++
++  /** One provider on its own, at its real pool size. */
++  const providerPanel = (view: ProviderView) => {
++    const { provider, label, icon, accounts, capacity, left, projection } = view;
++    const waiting = view.waiting;
++    const failed = view.failed;
++    const drain = isDrain
++      ? drainSeries(history, view.keys, range.startMs, Math.min(nowMs, range.endMs))
++      : [];
++    const drainMax = niceMax(Math.max(view.futureBurn, ...drain.map((point) => point.pool), 0));
++
++    return (
++      <section key={provider} className={styles.panel} data-provider={provider}>
++        <header className={styles.panelTitle}>
++          <img src={icon} alt="" />
++          <h2>{label}</h2>
++          <span className={styles.muted}>
++            {t('quota_pool.account_count', { count: view.accountCount })}
++            {view.unread > 0 && `, ${t('quota_pool.unread_count', { count: view.unread })}`}
++          </span>
++        </header>
++
++        {waiting ? (
++          <PoolLoading provider={provider} look={view.look} segments={view.accountCount} />
++        ) : failed ? (
++          <PoolReadFailed
++            provider={provider}
++            look={view.look}
++            segments={view.accountCount}
++            message={view.failMessage}
++            onRefresh={onRefresh}
++            disabled={refreshDisabled}
++          />
++        ) : null}
++        <RevealOnArrival waiting={waiting || failed} provider={provider}>
++          {!(waiting || failed) && (
++            <>
++              <div className={styles.summary}>
++                <div className={styles.total}>
++                  <strong>
++                    {accounts.length > 0 ? (
++                      <DitherNumber
++                        value={Math.round(left)}
++                        suffix="%"
++                        locales={locale}
++                        accent="var(--pool-line)"
++                      />
++                    ) : (
++                      '–'
++                    )}
++                  </strong>
++                  <span>{t('quota_pool.of', { capacity })}</span>
++                </div>
++                {stats(view)}
++              </div>
++
++              <PoolBars
++                accounts={accounts}
++                nowMs={nowMs}
++                sessionLabel={sessionLabelFor([provider])}
++              />
++
++              {provider === 'codex' && (
++                <CodexResetNotice
++                  resets={codexResets.resets}
++                  pending={noticeFor(view)}
++                  nowMs={nowMs}
++                  locale={locale}
++                />
++              )}
++
++              <PoolChart
++                provider={provider}
++                nowMs={nowMs}
++                startMs={range.startMs}
++                endMs={range.endMs}
++                days={range.days}
++                yMax={isDrain ? drainMax : Math.max(capacity, 100)}
++                unit={isDrain ? 'rate' : 'left'}
++                recorded={isDrain ? drain : view.series}
++                projected={
++                  isDrain
++                    ? [
++                        { t: nowMs, pool: view.futureBurn },
++                        { t: range.endMs, pool: view.futureBurn },
++                      ]
++                    : projection.points
++                }
++                refills={
++                  isDrain
++                    ? []
++                    : [...recordedRefills(view.series), ...groupRefills(projection.refills)]
++                }
++                emptyAt={view.canProject ? projection.poolEmptyAt : null}
++                locale={locale}
++                summary={t('quota_pool.chart_summary', {
++                  provider: label,
++                  left: Math.round(left),
++                  capacity,
++                })}
++              />
++
++              <footer className={styles.legend}>
++                <span className={styles.legendTitle}>{t('quota_pool.pool')}</span>
++                <span className={styles.legendItem}>
++                  <i className={styles.keyRecorded} />
++                  {t('quota_pool.recorded')}
++                </span>
++                <span className={styles.legendItem}>
++                  <i className={styles.keyProjected} />
++                  {t('quota_pool.projected')}
++                </span>
++                <span className={styles.legendNote}>{noteFor(view.measuredBurn !== null)}</span>
++              </footer>
++            </>
++          )}
++        </RevealOnArrival>
++      </section>
++    );
++  };
++
++  /**
++   * Every provider in one panel: a row of per-provider figures, one set of bars with a segment
++   * per account, and one chart with a line per provider. Providers hold different allowances,
++   * so each line is its pool as a share of its own capacity, on one 0 to 100% axis.
++   */
++  const combinedPanel = (views: ProviderView[]) => {
++    const ready = views.filter((view) => !view.waiting && !view.failed);
++    const allWaiting = views.every((view) => view.waiting);
++    const allFailed = !allWaiting && views.every((view) => view.failed || view.waiting);
++    const totalCount = views.reduce((sum, view) => sum + view.accountCount, 0);
++    const unread = views.reduce((sum, view) => sum + view.unread, 0);
++    const lead = views[0];
++    const look: PoolLook = {
++      kind: 'plan',
++      bars: Math.max(...views.map((view) => view.look.bars)),
++      notice: views.some((view) => view.provider === 'codex' && view.look.notice),
++    };
++    const anyMeasured = ready.some((view) => view.measuredBurn !== null);
++
++    const chartSeries: PoolChartSeries[] = ready.map((view) => {
++      const scale = 100 / Math.max(1, view.accounts.length);
++      if (isDrain) {
++        const drain = drainSeries(history, view.keys, range.startMs, Math.min(nowMs, range.endMs));
++        const rate = (view.futureBurn * scale) / 100;
++        return {
++          provider: view.provider,
++          label: view.label,
++          recorded: drain.map((point) => ({ t: point.t, pool: (point.pool * scale) / 100 })),
++          projected: [
++            { t: nowMs, pool: rate },
++            { t: range.endMs, pool: rate },
++          ],
++          refills: [],
++          emptyAt: null,
++        };
++      }
++      const toShare = (points: PoolPoint[]) =>
++        points.map((point) => ({ t: point.t, pool: (point.pool * scale) / 100 }));
++      return {
++        provider: view.provider,
++        label: view.label,
++        recorded: toShare(view.series),
++        projected: toShare(view.projection.points),
++        refills: [...recordedRefills(view.series), ...groupRefills(view.projection.refills)].map(
++          (refill) => ({ t: refill.t, gain: (refill.gain * scale) / 100 })
++        ),
++        emptyAt: view.canProject ? view.projection.poolEmptyAt : null,
++      };
++    });
++    const yMax = isDrain
++      ? niceMax(
++          Math.max(
++            0,
++            ...chartSeries
++              .flatMap((line) => [...line.recorded, ...line.projected])
++              .map((p) => p.pool)
++          )
++        )
++      : 100;
++    const allAccounts = ready.flatMap((view) => view.accounts);
++    const codexView = ready.find((view) => view.provider === 'codex');
++
++    return (
++      <section key="combined" className={styles.panel} data-provider={lead.provider}>
++        <header className={styles.panelTitle}>
++          <span className={styles.iconStack}>
++            {views.map((view) => (
++              <img key={view.provider} src={view.icon} alt="" />
++            ))}
++          </span>
++          <h2>{t('quota_pool.combined_title')}</h2>
++          <span className={styles.muted}>
++            {t('quota_pool.account_count', { count: totalCount })}
++            {unread > 0 && `, ${t('quota_pool.unread_count', { count: unread })}`}
++          </span>
++        </header>
++
++        {allWaiting ? (
++          <PoolLoading provider={lead.provider} look={look} segments={totalCount} />
++        ) : allFailed ? (
++          <PoolReadFailed
++            provider={lead.provider}
++            look={look}
++            segments={totalCount}
++            message={views.find((view) => view.failMessage)?.failMessage}
++            onRefresh={onRefresh}
++            disabled={refreshDisabled}
++          />
++        ) : null}
++        <RevealOnArrival waiting={allWaiting || allFailed} provider={lead.provider}>
++          {!(allWaiting || allFailed) && (
++            <>
++              <div className={styles.providerGrid}>
++                {views.map((view) => (
++                  <div
++                    key={view.provider}
++                    className={styles.providerCell}
++                    data-provider={view.provider}
++                  >
++                    <div className={styles.providerHead}>
++                      <i className={styles.swatch} />
++                      <img src={view.icon} alt="" />
++                      <span className={styles.providerName}>{view.label}</span>
++                      <span className={styles.muted}>
++                        {t('quota_pool.account_count', { count: view.accountCount })}
++                      </span>
++                    </div>
++                    {view.waiting ? (
++                      <div className={styles.providerState}>{t('quota_pool.reading')}</div>
++                    ) : view.failed ? (
++                      <div className={styles.providerState} title={view.failMessage}>
++                        {t('quota_pool.read_failed_title')}
++                      </div>
++                    ) : (
++                      <>
++                        <div className={styles.totalCompact}>
++                          <strong>
++                            <DitherNumber
++                              value={Math.round(view.left / Math.max(1, view.accounts.length))}
++                              suffix="%"
++                              locales={locale}
++                              accent="var(--pool-line)"
++                            />
++                          </strong>
++                          <span>
++                            {view.accounts.length > 1
++                              ? t('quota_pool.average_left', { count: view.accounts.length })
++                              : t('quota_pool.weekly_left')}
++                          </span>
++                        </div>
++                        {stats(view, true)}
++                      </>
++                    )}
++                  </div>
++                ))}
++              </div>
++
++              <PoolBars
++                accounts={allAccounts}
++                nowMs={nowMs}
++                sessionLabel={sessionLabelFor(ready.map((view) => view.provider))}
++                tinted
++              />
++
++              {codexView && (
++                <CodexResetNotice
++                  resets={codexResets.resets}
++                  pending={noticeFor(codexView)}
++                  nowMs={nowMs}
++                  locale={locale}
++                />
++              )}
++
++              <PoolChart
++                series={chartSeries}
++                nowMs={nowMs}
++                startMs={range.startMs}
++                endMs={range.endMs}
++                days={range.days}
++                yMax={yMax}
++                unit={isDrain ? 'rate' : 'left'}
++                locale={locale}
++                summary={t('quota_pool.combined_summary', {
++                  providers: ready
++                    .map(
++                      (view) =>
++                        `${view.label} ${Math.round(view.left / Math.max(1, view.accounts.length))}%`
++                    )
++                    .join(', '),
++                })}
++              />
++
++              <footer className={styles.legend}>
++                {ready.map((view) => (
++                  <span
++                    key={view.provider}
++                    className={`${styles.legendItem} ${styles.series}`}
++                    data-provider={view.provider}
++                  >
++                    <i className={styles.swatch} />
++                    {view.label}
++                  </span>
++                ))}
++                <span className={styles.legendItem}>
++                  <i className={styles.keyRecordedNeutral} />
++                  {t('quota_pool.recorded')}
++                </span>
++                <span className={styles.legendItem}>
++                  <i className={styles.keyProjectedNeutral} />
++                  {t('quota_pool.projected')}
++                </span>
++                <span className={styles.legendNote}>
++                  {isDrain ? t('quota_pool.note_combined_drain') : t('quota_pool.note_combined')}{' '}
++                  {noteFor(anyMeasured)}
++                </span>
++              </footer>
++            </>
++          )}
++        </RevealOnArrival>
++      </section>
++    );
++  };
++
++  const views = providers.map(viewFor);
++  // Credits outlast a Codex plan's own limit, so the balance replaces the plan chart.
++  const onCredits = (view: ProviderView) => view.provider === 'codex' && view.credits.length > 0;
++  const planViews = views.filter((view) => !onCredits(view));
++  const creditViews = views.filter(onCredits);
++  const combine = tab === 'all' && planViews.length > 1;
 +
 +  return (
 +    <div className={styles.section}>
@@ -15799,247 +16586,51 @@ index 00000000..35436a20
 +        locale={locale}
 +      />
 +
-+      {providers.map((provider) => {
-+        const own = rows.filter((row) => row.provider === provider);
-+        const included = own.filter((row) => !prefs.excluded.includes(row.key));
-+        const accounts = included.flatMap((row) => (row.account ? [row.account] : []));
-+        const keys = included.map((row) => row.key);
-+        const unread = included.length - accounts.length;
-+        const failed =
-+          accounts.length === 0 &&
-+          included.length > 0 &&
-+          included.every((row) => row.status === 'error');
-+        // Before the credential list arrives there are no rows at all: wait on the placeholder.
-+        const pending = placeholder?.find((item) => item.provider === provider);
-+        const waiting =
-+          pending !== undefined || (accounts.length === 0 && included.length > 0 && !failed);
-+        const failMessage = included.find((row) => row.error)?.error;
-+        const accountCount = pending?.accounts ?? included.length;
-+        const look = layoutHint.pools[provider] ?? DEFAULT_POOL_LOOK;
-+        const noticePending = !codexResets.settled && look.notice;
-+
-+        const left = poolPercent(accounts);
-+        const capacity = accounts.length * 100;
-+        const measuredBurn = burnRatePerHour(history, keys, nowMs, prefs.burnHours);
-+        const futureBurn = (measuredBurn ?? 0) * FUTURE_USAGE[prefs.future];
-+        const horizonEnd = Math.max(range.endMs, nowMs + 14 * DAY_MS);
-+        const projection = projectPool(accounts, nowMs, futureBurn, horizonEnd, routingOrder);
-+        const lookahead = projectPool(accounts, nowMs, futureBurn, undefined, routingOrder);
-+        const series = recordedSeries(history, keys);
-+        const canProject = measuredBurn !== null || prefs.future === 'none';
-+        const nextReset = groupRefills(lookahead.refills)[0] ?? null;
-+        const firstEmptyName = own.find((row) => row.key === lookahead.firstEmpty?.key)?.name ?? '';
-+        const isDrain = prefs.mode === 'drain';
-+
-+        const drain = isDrain
-+          ? drainSeries(history, keys, range.startMs, Math.min(nowMs, range.endMs))
-+          : [];
-+        const drainMax = niceMax(Math.max(futureBurn, ...drain.map((point) => point.pool), 0));
-+        const chartProjected = isDrain
-+          ? [
-+              { t: nowMs, pool: futureBurn },
-+              { t: range.endMs, pool: futureBurn },
-+            ]
-+          : projection.points;
-+        const label = getTypeLabel(t, provider);
-+        const icon = getAuthFileIcon(provider, resolvedTheme) ?? undefined;
-+
-+        // Credits outlast a Codex plan's own limit, so the balance replaces the plan chart.
-+        const credits = included.flatMap((row) => (row.credits ? [row.credits] : []));
-+        if (provider === 'codex' && credits.length > 0) {
-+          return (
-+            <CreditsPanel
-+              key={provider}
-+              label={label}
-+              icon={icon}
-+              includedCount={included.length}
-+              accounts={credits}
-+              history={creditHistory}
-+              prefs={prefs}
-+              range={range}
-+              nowMs={nowMs}
-+              locale={locale}
-+              fromCollector={serverHistory !== null}
-+              resets={codexResets.resets}
-+              noticePending={noticePending}
-+            />
-+          );
-+        }
-+
-+        return (
-+          <section key={provider} className={styles.panel} data-provider={provider}>
-+            <header className={styles.panelTitle}>
-+              <img src={icon} alt="" />
-+              <h2>{label}</h2>
-+              <span className={styles.muted}>
-+                {t('quota_pool.account_count', { count: accountCount })}
-+                {unread > 0 && `, ${t('quota_pool.unread_count', { count: unread })}`}
-+              </span>
-+            </header>
-+
-+            {waiting ? (
-+              <PoolLoading provider={provider} look={look} segments={accountCount} />
-+            ) : failed ? (
-+              <PoolReadFailed
-+                provider={provider}
-+                look={look}
-+                segments={accountCount}
-+                message={failMessage}
-+                onRefresh={onRefresh}
-+                disabled={refreshDisabled}
-+              />
-+            ) : null}
-+            <RevealOnArrival waiting={waiting || failed} provider={provider}>
-+              {!(waiting || failed) && (
-+                <>
-+                  <div className={styles.summary}>
-+                    <div className={styles.total}>
-+                      <strong>
-+                        {accounts.length > 0 ? (
-+                          <DitherNumber
-+                            value={Math.round(left)}
-+                            suffix="%"
-+                            locales={locale}
-+                            accent="var(--pool-line)"
-+                          />
-+                        ) : (
-+                          '–'
-+                        )}
-+                      </strong>
-+                      <span>{t('quota_pool.of', { capacity })}</span>
-+                    </div>
-+                    <dl className={styles.stats}>
-+                      <div>
-+                        <dt>{t('quota_pool.pool_empty')}</dt>
-+                        <dd>
-+                          {!canProject || accounts.length === 0 ? (
-+                            <span className={styles.muted}>–</span>
-+                          ) : lookahead.poolEmptyAt !== null ? (
-+                            formatMoment(lookahead.poolEmptyAt)
-+                          ) : (
-+                            <span className={styles.muted}>
-+                              {t('quota_pool.not_by', { date: formatDay(lookahead.horizonMs) })}
-+                            </span>
-+                          )}
-+                        </dd>
-+                      </div>
-+                      <div>
-+                        <dt>{t('quota_pool.first_empty')}</dt>
-+                        <dd>
-+                          {canProject && lookahead.firstEmpty ? (
-+                            <>
-+                              <span
-+                                className={styles.statName}
-+                                data-sensitive
-+                                title={firstEmptyName}
-+                              >
-+                                {firstEmptyName}
-+                              </span>{' '}
-+                              {lookahead.firstEmpty.t <= nowMs
-+                                ? t('quota_pool.empty_now')
-+                                : t('quota_pool.in', {
-+                                    time: formatDuration(lookahead.firstEmpty.t - nowMs),
-+                                  })}
-+                            </>
-+                          ) : (
-+                            <span className={styles.muted}>–</span>
-+                          )}
-+                        </dd>
-+                      </div>
-+                      <div>
-+                        <dt>{t('quota_pool.next_reset')}</dt>
-+                        <dd>
-+                          {nextReset ? (
-+                            <>
-+                              {`+${Math.round(nextReset.gain)}%`}{' '}
-+                              <span className={styles.statTime}>{formatMoment(nextReset.t)}</span>
-+                            </>
-+                          ) : (
-+                            <span className={styles.muted}>–</span>
-+                          )}
-+                        </dd>
-+                      </div>
-+                      <div>
-+                        <dt>{t('quota_pool.burn_last', { hours: prefs.burnHours })}</dt>
-+                        <dd>
-+                          {measuredBurn === null ? (
-+                            <span className={styles.muted}>–</span>
-+                          ) : (
-+                            `${measuredBurn.toFixed(1)}%/h`
-+                          )}
-+                        </dd>
-+                      </div>
-+                    </dl>
-+                  </div>
-+
-+                  <PoolBars accounts={accounts} nowMs={nowMs} />
-+
-+                  {provider === 'codex' && (
-+                    <CodexResetNotice
-+                      resets={codexResets.resets}
-+                      pending={noticePending}
-+                      nowMs={nowMs}
-+                      locale={locale}
-+                    />
-+                  )}
-+
-+                  <PoolChart
-+                    provider={provider}
-+                    nowMs={nowMs}
-+                    startMs={range.startMs}
-+                    endMs={range.endMs}
-+                    days={range.days}
-+                    yMax={isDrain ? drainMax : Math.max(capacity, 100)}
-+                    unit={isDrain ? 'rate' : 'left'}
-+                    recorded={isDrain ? drain : series}
-+                    projected={chartProjected}
-+                    refills={
-+                      isDrain
-+                        ? []
-+                        : [...recordedRefills(series), ...groupRefills(projection.refills)]
-+                    }
-+                    emptyAt={canProject ? projection.poolEmptyAt : null}
-+                    locale={locale}
-+                    summary={t('quota_pool.chart_summary', {
-+                      provider: label,
-+                      left: Math.round(left),
-+                      capacity,
-+                    })}
-+                  />
-+
-+                  <footer className={styles.legend}>
-+                    <span className={styles.legendTitle}>{t('quota_pool.pool')}</span>
-+                    <span className={styles.legendItem}>
-+                      <i className={styles.keyRecorded} />
-+                      {t('quota_pool.recorded')}
-+                    </span>
-+                    <span className={styles.legendItem}>
-+                      <i className={styles.keyProjected} />
-+                      {t('quota_pool.projected')}
-+                    </span>
-+                    <span className={styles.legendNote}>
-+                      {measuredBurn === null
-+                        ? t('quota_pool.note_collecting')
-+                        : t(
-+                            serverHistory ? 'quota_pool.note_collector' : 'quota_pool.note_browser'
-+                          )}
-+                    </span>
-+                  </footer>
-+                </>
-+              )}
-+            </RevealOnArrival>
-+          </section>
-+        );
-+      })}
++      {combine ? combinedPanel(planViews) : planViews.map(providerPanel)}
++      {creditViews.map(creditsPanel)}
 +    </div>
 +  );
 +}
++
++/** What the short window is called: Claude and Codex have a session, Devin a day. */
++function sessionLabelFor(providers: readonly PoolProvider[]): 'session' | 'daily' | 'short' {
++  const hasDevin = providers.includes('devin');
++  if (!hasDevin) return 'session';
++  return providers.every((provider) => provider === 'devin') ? 'daily' : 'short';
++}
++
++interface ProviderView {
++  provider: PoolProvider;
++  label: string;
++  icon: string | undefined;
++  own: PoolRow[];
++  included: PoolRow[];
++  accounts: PoolAccount[];
++  keys: string[];
++  unread: number;
++  failed: boolean;
++  waiting: boolean;
++  failMessage: string | undefined;
++  accountCount: number;
++  look: PoolLook;
++  left: number;
++  capacity: number;
++  measuredBurn: number | null;
++  futureBurn: number;
++  canProject: boolean;
++  projection: PoolProjection;
++  lookahead: PoolProjection;
++  series: PoolPoint[];
++  nextReset: PoolRefill | null;
++  firstEmptyName: string;
++  credits: CreditAccount[];
++}
 diff --git a/src/features/quota/pool/barRows.ts b/src/features/quota/pool/barRows.ts
 new file mode 100644
-index 00000000..82c43c18
+index 00000000..a2045478
 --- /dev/null
 +++ b/src/features/quota/pool/barRows.ts
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,99 @@
 +/**
 + * Rows for the per-window bars (Session and Weekly), laid out like T3 Code's usage page:
 + * each account is one segment, filled to its percent left, with a tick at the share of its
@@ -16051,12 +16642,13 @@ index 00000000..82c43c18
 +import type { PoolAccount } from './model';
 +
 +const HOUR_MS = 3_600_000;
-+const FIVE_HOUR_MS = 5 * HOUR_MS;
++const FIVE_HOURS = 5;
 +
 +export type PoolWindow = 'session' | 'weekly';
 +
 +export interface PoolBarSegment {
 +  key: string;
++  provider: PoolAccount['provider'];
 +  name: string;
 +  left: number;
 +  /** Share of the window still to run, 0 to 1, or null when no window is running. */
@@ -16083,10 +16675,13 @@ index 00000000..82c43c18
 +  const left = window === 'session' ? account.fiveHourLeft : account.leftPercent;
 +  if (left === null || left === undefined) return null;
 +  const resetAtMs = window === 'session' ? (account.fiveHourResetAtMs ?? null) : account.resetAtMs;
-+  const periodMs = window === 'session' ? FIVE_HOUR_MS : account.periodHours * HOUR_MS;
++  const periodMs =
++    (window === 'session' ? (account.shortPeriodHours ?? FIVE_HOURS) : account.periodHours) *
++    HOUR_MS;
 +  const running = resetAtMs !== null && resetAtMs > nowMs && periodMs > 0;
 +  return {
 +    key: account.key,
++    provider: account.provider,
 +    name: account.name,
 +    left,
 +    timeLeft: running ? clamp01((resetAtMs - nowMs) / periodMs) : null,
@@ -16379,21 +16974,24 @@ index 00000000..7d58997a
 +  );
 diff --git a/src/features/quota/pool/model.ts b/src/features/quota/pool/model.ts
 new file mode 100644
-index 00000000..f3d34cb4
+index 00000000..8132009e
 --- /dev/null
 +++ b/src/features/quota/pool/model.ts
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,406 @@
 +/**
 + * Pooled quota: adds every account's weekly limit into one number, then projects it forward.
 + *
 + * Pure functions with the clock passed in, so tests/quotaPoolModel.test.ts can drive them.
 + */
 +
-+import type { ClaudeQuotaState, CodexQuotaState } from '@/types';
++import type { ClaudeQuotaState, CodexQuotaState, DevinQuotaState } from '@/types';
 +
-+export type PoolProvider = 'claude' | 'codex';
++export type PoolProvider = 'claude' | 'codex' | 'devin';
 +
-+export const POOL_PROVIDERS: readonly PoolProvider[] = ['claude', 'codex'];
++export const POOL_PROVIDERS: readonly PoolProvider[] = ['claude', 'codex', 'devin'];
++
++export const isPoolProvider = (type: string): type is PoolProvider =>
++  (POOL_PROVIDERS as readonly string[]).includes(type);
 +
 +const HOUR_MS = 3_600_000;
 +const DAY_MS = 24 * HOUR_MS;
@@ -16413,9 +17011,19 @@ index 00000000..f3d34cb4
 +/** Less history than this cannot give a meaningful burn rate. */
 +const MIN_BURN_SPAN_MS = 10 * 60_000;
 +
++const FIVE_HOURS = 5;
++
 +const WEEKLY_WINDOW_ID: Record<PoolProvider, string> = {
 +  claude: 'seven-day',
 +  codex: 'weekly',
++  devin: 'weekly',
++};
++
++/** The short window beside the weekly one: five hours for Claude and Codex, a day for Devin. */
++const SHORT_WINDOW_ID: Record<PoolProvider, string> = {
++  claude: 'five-hour',
++  codex: 'five-hour',
++  devin: 'daily',
 +};
 +
 +export interface PoolAccount {
@@ -16425,9 +17033,12 @@ index 00000000..f3d34cb4
 +  leftPercent: number;
 +  resetAtMs: number | null;
 +  periodHours: number;
++  /** Percent left in the short window (five hours, or Devin's day). */
 +  fiveHourLeft: number | null;
-+  /** When the five-hour window next resets, if one is running. */
++  /** When the short window next resets, if one is running. */
 +  fiveHourResetAtMs?: number | null;
++  /** Length of the short window. Five hours when absent. */
++  shortPeriodHours?: number;
 +}
 +
 +/** [timestamp, weekly percent left] */
@@ -16457,35 +17068,74 @@ index 00000000..f3d34cb4
 + * Reads one account's weekly limit. A window whose reset has passed has refilled, even when
 + * the last read said otherwise, so it rolls forward to its next reset.
 + */
++interface WindowRead {
++  id: string;
++  left: number | null;
++  resetAtMs: number | null;
++  periodHours?: number | null;
++}
++
++/** Claude and Codex report percent used; Devin reports percent remaining. */
++const readWindows = (
++  provider: PoolProvider,
++  quota: ClaudeQuotaState | CodexQuotaState | DevinQuotaState
++): WindowRead[] => {
++  if (provider === 'devin') {
++    return ((quota as DevinQuotaState).windows ?? []).map((window) => ({
++      id: window.id,
++      left: window.remainingPercent,
++      resetAtMs: window.resetAtMs,
++      periodHours: window.periodHours,
++    }));
++  }
++  return ((quota as ClaudeQuotaState | CodexQuotaState).windows ?? []).map((window) => ({
++    id: window.id,
++    left:
++      window.usedPercent === null || window.usedPercent === undefined
++        ? null
++        : 100 - window.usedPercent,
++    resetAtMs: window.resetAtMs ?? null,
++    periodHours: window.periodHours,
++  }));
++};
++
++/**
++ * Reads one account's weekly limit. A window whose reset has passed has refilled, even when
++ * the last read said otherwise, so it rolls forward to its next reset.
++ */
 +export const buildPoolAccount = (
 +  key: string,
 +  provider: PoolProvider,
 +  name: string,
-+  quota: ClaudeQuotaState | CodexQuotaState | undefined,
++  quota: ClaudeQuotaState | CodexQuotaState | DevinQuotaState | undefined,
 +  nowMs: number
 +): PoolAccount | null => {
 +  if (quota?.status !== 'success') return null;
-+  const windows = quota.windows ?? [];
++  const windows = readWindows(provider, quota);
 +  const weekly = windows.find((window) => window.id === WEEKLY_WINDOW_ID[provider]);
-+  if (!weekly || weekly.usedPercent === null || weekly.usedPercent === undefined) return null;
++  if (!weekly || weekly.left === null) return null;
 +
 +  const periodHours =
 +    weekly.periodHours && weekly.periodHours > 0 ? weekly.periodHours : WEEK_HOURS;
 +  const periodMs = periodHours * HOUR_MS;
-+  let resetAtMs = weekly.resetAtMs ?? null;
-+  let leftPercent = clampPercent(100 - weekly.usedPercent);
++  let resetAtMs = weekly.resetAtMs;
++  let leftPercent = clampPercent(weekly.left);
 +  if (resetAtMs !== null && resetAtMs <= nowMs) {
 +    leftPercent = 100;
 +    resetAtMs += Math.ceil((nowMs - resetAtMs + 1) / periodMs) * periodMs;
 +  }
 +
-+  const fiveHour = windows.find((window) => window.id === 'five-hour');
-+  const fiveHourUsed = fiveHour?.usedPercent ?? null;
-+  const fiveHourExpired = fiveHour?.resetAtMs != null && fiveHour.resetAtMs <= nowMs;
++  const short = windows.find((window) => window.id === SHORT_WINDOW_ID[provider]);
++  const shortExpired = short?.resetAtMs != null && short.resetAtMs <= nowMs;
 +  let fiveHourLeft: number | null = null;
-+  if (fiveHourUsed !== null)
-+    fiveHourLeft = fiveHourExpired ? 100 : clampPercent(100 - fiveHourUsed);
-+  const fiveHourResetAtMs = fiveHourExpired ? null : (fiveHour?.resetAtMs ?? null);
++  if (short && short.left !== null) fiveHourLeft = shortExpired ? 100 : clampPercent(short.left);
++  const fiveHourResetAtMs = shortExpired ? null : (short?.resetAtMs ?? null);
++  const shortPeriodHours =
++    short?.periodHours && short.periodHours > 0
++      ? short.periodHours
++      : provider === 'devin'
++        ? 24
++        : FIVE_HOURS;
 +
 +  return {
 +    key,
@@ -16496,6 +17146,7 @@ index 00000000..f3d34cb4
 +    periodHours,
 +    fiveHourLeft,
 +    fiveHourResetAtMs,
++    shortPeriodHours,
 +  };
 +};
 +
@@ -16848,17 +17499,18 @@ index 00000000..ea056dff
 +}
 diff --git a/src/features/quota/pool/useQuotaPoolAutoRefresh.ts b/src/features/quota/pool/useQuotaPoolAutoRefresh.ts
 new file mode 100644
-index 00000000..9df6725a
+index 00000000..72870e2d
 --- /dev/null
 +++ b/src/features/quota/pool/useQuotaPoolAutoRefresh.ts
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,47 @@
 +import { useEffect, useMemo, useRef } from 'react';
 +import type { QuotaFileEntry } from '../logic';
++import { isPoolProvider } from './model';
 +
 +export const POOL_REFRESH_INTERVAL_MS = 5 * 60_000;
 +
 +/**
-+ * Keeps the pool charts current: reads Claude and Codex accounts on arrival and every few minutes
++ * Keeps the pool charts current: reads Claude, Codex and Devin accounts on arrival and every few minutes
 + * while the page is visible. Each read is also what adds a point to the recorded line.
 + */
 +export function useQuotaPoolAutoRefresh(
@@ -16867,10 +17519,7 @@ index 00000000..9df6725a
 +  enabled: boolean
 +) {
 +  const targets = useMemo(
-+    () =>
-+      entries.filter(
-+        (entry) => (entry.type === 'claude' || entry.type === 'codex') && !entry.file.disabled
-+      ),
++    () => entries.filter((entry) => isPoolProvider(entry.type) && !entry.file.disabled),
 +    [entries]
 +  );
 +  // Refreshing the list makes new objects, but only a changed account set should reload early.
@@ -17783,7 +18432,7 @@ index 93f30b00..20563eec 100644
      escapeValue: false, // React 已经转义
    },
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
-index 80a14492..e22d308d 100644
+index 80a14492..656b18ba 100644
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
 @@ -58,7 +58,7 @@
@@ -17911,13 +18560,21 @@ index 80a14492..e22d308d 100644
            "session_affinity_ttl": "Session Affinity TTL",
            "force_model_prefix": "Force Model Prefix",
            "force_model_prefix_desc": "Unprefixed model requests only use credentials without prefix",
-@@ -1587,6 +1555,73 @@
+@@ -1587,6 +1555,82 @@
        }
      }
    },
 +  "quota_pool": {
 +    "bars_session": "Session",
 +    "bars_weekly": "Weekly",
++    "bars_daily": "Daily",
++    "bars_short": "Session / Daily",
++    "combined_title": "All providers",
++    "combined_summary": "Weekly quota left per provider, as a share of each provider's capacity: {{providers}}. Use the left and right arrow keys to read other times.",
++    "average_left": "avg left across {{count}}",
++    "weekly_left": "weekly left",
++    "note_combined": "Each line is a provider's weekly pool as a share of its capacity.",
++    "note_combined_drain": "Each line is a provider's burn per account.",
 +    "bars_left": "{{percent}}% left",
 +    "bars_resets_in": "resets in {{time}}",
 +    "bars_gain_hint": "Added back to this average at the next reset",
@@ -17941,6 +18598,7 @@ index 80a14492..e22d308d 100644
 +    "future_none": "No more use",
 +    "accounts": "Accounts",
 +    "account_left": "{{weekly}}% week, {{fiveHour}} 5h",
++    "account_left_daily": "{{weekly}}% week, {{fiveHour}} day",
 +    "account_unread": "Not read",
 +    "range": "{{start}} to {{end}}",
 +    "earlier": "Show the previous week",
@@ -17985,7 +18643,7 @@ index 80a14492..e22d308d 100644
    "quota_management": {
      "search_label": "Search accounts",
      "search_placeholder": "Search by filename or email",
-@@ -1599,7 +1634,8 @@
+@@ -1599,7 +1643,8 @@
      "sort_label": "Sort",
      "sort_default": "Default",
      "sort_soonest": "Soonest recovery",
@@ -17995,7 +18653,7 @@ index 80a14492..e22d308d 100644
      "meta_loaded": "{{count}} loaded",
      "meta_attention": "{{count}} need attention",
      "empty_title": "No quota-capable credentials",
-@@ -1692,9 +1728,11 @@
+@@ -1692,9 +1737,11 @@
      "strategy_round_robin": "Round-robin",
      "strategy_weighted_round_robin": "Weighted round-robin",
      "strategy_fill_first": "Fill first",
@@ -18007,7 +18665,7 @@ index 80a14492..e22d308d 100644
      "affinity_label": "Session affinity",
      "affinity_desc": "Requests of one session stick to one credential, failing over when it becomes unavailable.",
      "retry_label": "Failover",
-@@ -1728,171 +1766,6 @@
+@@ -1728,171 +1775,6 @@
      "duration_minutes": "{{count}}m",
      "duration_hours": "{{count}}h"
    },
@@ -18179,7 +18837,7 @@ index 80a14492..e22d308d 100644
    "system_info": {
      "title": "Management Center Info",
      "about_title": "CLI Proxy API Management Center",
-@@ -1943,23 +1816,6 @@
+@@ -1943,23 +1825,6 @@
      "copy_failed": "Copy failed",
      "link_copied": "Link copied to clipboard"
    },
@@ -18203,7 +18861,7 @@ index 80a14492..e22d308d 100644
    "sidebar": {
      "toggle_expand": "Expand sidebar",
      "toggle_collapse": "Collapse sidebar",
-@@ -2083,7 +1939,7 @@
+@@ -2083,7 +1948,7 @@
        "activeCount": "{{active}}/{{total}} active"
      },
      "providerNames": {
@@ -18212,7 +18870,7 @@ index 80a14492..e22d308d 100644
        "meta": "Muse (Meta)",
        "gemini": "Gemini",
        "interactions": "Interactions API",
-@@ -2121,7 +1977,6 @@
+@@ -2121,7 +1986,6 @@
        "detailHint": "{{provider}} is persisted into the matching API key configs by protocol; this view manages them together.",
        "registerLink": "Register here",
        "registerNow": "Register now",
@@ -18220,7 +18878,7 @@ index 80a14492..e22d308d 100644
        "dashboardLink": "Dashboard",
        "emptyRegisterHint": "No configuration yet.",
        "apiKeyHint": "This key is only written to the selected group/protocol config.",
-@@ -2146,8 +2001,8 @@
+@@ -2146,8 +2010,8 @@
        "urlMode": "{{provider}} URL",
        "urlHint": "All URLs use the same API conventions. Saving writes only the endpoint for the current grouped protocol.",
        "urlOptions": {
@@ -18231,7 +18889,7 @@ index 80a14492..e22d308d 100644
          "standard": "Standard URL",
          "direct": "Direct URL",
          "domestic": "China mainland route",
-@@ -2156,8 +2011,8 @@
+@@ -2156,8 +2020,8 @@
          "global": "Global"
        },
        "urlOptionDescriptions": {
@@ -18242,7 +18900,7 @@ index 80a14492..e22d308d 100644
          "domestic": "For users and workloads in mainland China; usually lower latency in mainland networks.",
          "overseas": "For overseas deployments, cross-border access, or workloads that need overseas models.",
          "mainlandChinaRecommended": "Recommended for users and workloads on mainland China networks.",
-@@ -2190,14 +2045,6 @@
+@@ -2190,14 +2054,6 @@
          "openai": "OpenAI Compatible",
          "gemini": "Gemini",
          "codexResponses": "Codex API (Responses)"
@@ -18257,7 +18915,7 @@ index 80a14492..e22d308d 100644
        }
      },
      "status": {
-@@ -2428,5 +2275,36 @@
+@@ -2428,5 +2284,36 @@
      "error": "Binding failed. Please start over.",
      "unsupported": "This backend does not support SIWC binding.",
      "expired": "The binding session expired. Please start over."
@@ -35679,10 +36337,10 @@ index f029b636..e68fcbba 100644
 +  }
 +}
 diff --git a/src/styles/themes.scss b/src/styles/themes.scss
-index df560a2c..da64a23b 100644
+index df560a2c..34db6126 100644
 --- a/src/styles/themes.scss
 +++ b/src/styles/themes.scss
-@@ -1,243 +1,98 @@
+@@ -1,243 +1,99 @@
  /**
 - * 主题样式
 + * Theme tokens. The panel is dark only.
@@ -35970,6 +36628,7 @@ index df560a2c..da64a23b 100644
 -  --glass-border: color-mix(in srgb, var(--border-color) 55%, transparent);
 +  --pool-claude: #f48e73;
 +  --pool-codex: #7fadfb;
++  --pool-devin: #5fd4a8;
 +  --pool-grid: #181818;
 +  --pool-grid-strong: #1f1f1f;
  
@@ -38020,6 +38679,68 @@ index 00000000..3b122fde
 +test('formatCreditBalance tidies the reported string and keeps unreadable text', () => {
 +  expect(formatCreditBalance('1117.4813325000', 'en')).toBe('1,117');
 +  expect(formatCreditBalance('n/a', 'en')).toBe('n/a');
++});
+diff --git a/tests/quotaPoolDevin.test.ts b/tests/quotaPoolDevin.test.ts
+new file mode 100644
+index 00000000..0bdae21f
+--- /dev/null
++++ b/tests/quotaPoolDevin.test.ts
+@@ -0,0 +1,56 @@
++import { describe, expect, test } from 'bun:test';
++import { poolBarRows } from '../src/features/quota/pool/barRows';
++import { buildPoolAccount, isPoolProvider } from '../src/features/quota/pool/model';
++import type { DevinQuotaState } from '../src/types';
++
++const NOW = 1_800_000_000_000;
++const HOUR = 3_600_000;
++
++const devinQuota = (
++  weekly: number | null,
++  daily: number | null,
++  dailyResetAtMs: number | null = NOW + 10 * HOUR
++): DevinQuotaState => ({
++  status: 'success',
++  windows: [
++    { id: 'daily', remainingPercent: daily, resetAtMs: dailyResetAtMs, periodHours: 24 },
++    { id: 'weekly', remainingPercent: weekly, resetAtMs: NOW + 5 * 24 * HOUR, periodHours: 168 },
++  ],
++  observedAtMs: NOW,
++  plan: 'Max',
++  planStartMs: null,
++  planEndMs: null,
++});
++
++describe('Devin in the quota pool', () => {
++  test('is a pool provider', () => {
++    expect(isPoolProvider('devin')).toBe(true);
++    expect(isPoolProvider('kimi')).toBe(false);
++  });
++
++  test('reads remaining percent directly, with the daily window as the short one', () => {
++    const built = buildPoolAccount('d', 'devin', 'd', devinQuota(81, 100), NOW);
++    expect(built?.leftPercent).toBe(81);
++    expect(built?.resetAtMs).toBe(NOW + 5 * 24 * HOUR);
++    expect(built?.fiveHourLeft).toBe(100);
++    expect(built?.fiveHourResetAtMs).toBe(NOW + 10 * HOUR);
++    expect(built?.shortPeriodHours).toBe(24);
++  });
++
++  test('skips an account with no weekly reading', () => {
++    expect(buildPoolAccount('d', 'devin', 'd', devinQuota(null, 50), NOW)).toBeNull();
++  });
++
++  test('treats a passed daily reset as refilled', () => {
++    const built = buildPoolAccount('d', 'devin', 'd', devinQuota(40, 10, NOW - HOUR), NOW);
++    expect(built?.fiveHourLeft).toBe(100);
++    expect(built?.fiveHourResetAtMs).toBeNull();
++  });
++
++  test('paces the daily bar against a 24-hour window', () => {
++    const built = buildPoolAccount('d', 'devin', 'd', devinQuota(81, 60, NOW + 12 * HOUR), NOW);
++    const session = poolBarRows([built!], NOW).find((row) => row.window === 'session');
++    expect(session?.segments[0].timeLeft).toBeCloseTo(0.5);
++    expect(session?.segments[0].provider).toBe('devin');
++  });
 +});
 diff --git a/tests/quotaPoolModel.test.ts b/tests/quotaPoolModel.test.ts
 new file mode 100644
