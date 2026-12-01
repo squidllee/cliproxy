@@ -11324,7 +11324,7 @@ index 053737d1..134db6ab 100644
  
  /* ---------- 工作区（tabs + 网格 + 分页） ---------- */
 diff --git a/src/features/quota/QuotaPage.tsx b/src/features/quota/QuotaPage.tsx
-index d7168ac1..8a754186 100644
+index d7168ac1..3f6c6456 100644
 --- a/src/features/quota/QuotaPage.tsx
 +++ b/src/features/quota/QuotaPage.tsx
 @@ -2,7 +2,7 @@
@@ -11417,7 +11417,7 @@ index d7168ac1..8a754186 100644
 -  const { pageItems, currentPage, totalPages } = useMemo(
 -    () => paginate(sortedEntries, page, QUOTA_PAGE_SIZE),
 -    [sortedEntries, page]
-+  // Claude and Codex sit in the ledger in full; other providers keep paged cards.
++  // Claude, Codex and Devin sit in the ledger (inside the pool panel); others keep paged cards.
 +  const ledgerEntries = useMemo(() => sortedEntries.filter(isLedgerEntry), [sortedEntries]);
 +  const cardEntries = useMemo(
 +    () => sortedEntries.filter((entry) => !isLedgerEntry(entry)),
@@ -11510,7 +11510,7 @@ index d7168ac1..8a754186 100644
              counts={tabCounts}
              active={tab}
              resolvedTheme={resolvedTheme}
-@@ -346,6 +390,18 @@ export function QuotaPage() {
+@@ -346,6 +390,32 @@ export function QuotaPage() {
            />
          </div>
  
@@ -11524,12 +11524,26 @@ index d7168ac1..8a754186 100644
 +          onRefresh={handleRefreshAll}
 +          refreshDisabled={disableControls || loading || batchLoading}
 +          placeholder={initialLoading ? skeleton.pools : undefined}
++          ledger={
++            <QuotaLedger
++              compact
++              entries={ledgerEntries}
++              quotaFor={getQuota}
++              resolvedTheme={resolvedTheme}
++              canRefresh={canUseActions}
++              resettingName={resettingQuotaName}
++              onRefresh={(entry) => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
++              onReset={(entry) => resetQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
++              onRenamed={() => void loadFiles()}
++              placeholder={initialLoading ? skeleton.ledger : undefined}
++            />
++          }
 +        />
 +
          <div className={styles.toolbar}>
            <div className={styles.search}>
              <IconSearch size={16} className={styles.searchIcon} aria-hidden="true" />
-@@ -390,13 +446,7 @@ export function QuotaPage() {
+@@ -390,13 +460,7 @@ export function QuotaPage() {
            </div>
          )}
  
@@ -11544,7 +11558,7 @@ index d7168ac1..8a754186 100644
            <EmptyState
              title={
                search.trim()
-@@ -425,24 +475,47 @@ export function QuotaPage() {
+@@ -425,24 +489,36 @@ export function QuotaPage() {
              }
            />
          ) : (
@@ -11564,17 +11578,6 @@ index d7168ac1..8a754186 100644
 -            ))}
 -          </div>
 +          <>
-+            <QuotaLedger
-+              entries={ledgerEntries}
-+              quotaFor={getQuota}
-+              resolvedTheme={resolvedTheme}
-+              canRefresh={canUseActions}
-+              resettingName={resettingQuotaName}
-+              onRefresh={(entry) => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
-+              onReset={(entry) => resetQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
-+              onRenamed={() => void loadFiles()}
-+              placeholder={initialLoading ? skeleton.ledger : undefined}
-+            />
 +            {initialLoading
 +              ? skeleton.cards.length > 0 && (
 +                  <div className={styles.grid} aria-hidden="true">
@@ -11608,7 +11611,7 @@ index d7168ac1..8a754186 100644
            <div className={styles.pagination}>
              <Button
                variant="secondary"
-@@ -456,7 +529,7 @@ export function QuotaPage() {
+@@ -456,7 +532,7 @@ export function QuotaPage() {
                {t('auth_files.pagination_info', {
                  current: currentPage,
                  total: totalPages,
@@ -11617,7 +11620,7 @@ index d7168ac1..8a754186 100644
                })}
              </div>
              <Button
-@@ -469,14 +542,6 @@ export function QuotaPage() {
+@@ -469,14 +545,6 @@ export function QuotaPage() {
              </Button>
            </div>
          )}
@@ -12257,6 +12260,66 @@ index 083c9030..b683b064 100644
              {lane.displayName}
            </span>
            {periodLabel && <span className={styles.lanePeriod}>{periodLabel}</span>}
+diff --git a/src/features/quota/hooks/useQuotaBatchLoader.ts b/src/features/quota/hooks/useQuotaBatchLoader.ts
+index f9538b16..cb3162d2 100644
+--- a/src/features/quota/hooks/useQuotaBatchLoader.ts
++++ b/src/features/quota/hooks/useQuotaBatchLoader.ts
+@@ -2,13 +2,14 @@
+  * 混合提供商批量额度加载（原 useQuotaLoader 的跨分区泛化）。
+  *
+  * 保留的三道守卫与旧实现逐一对应：
+- * - loadingRef：并发批量加载去重；
++ * - loadingRef：同一时刻只跑一批；运行中到达的请求排队，当前批结束后合并补跑
++ *   （直接丢弃会让页面首开时 Devin 自动加载吞掉池刷新，Claude/Codex 一直读不到）；
+  * - requestIdRef：被超越的响应直接丢弃；
+  * - cacheGeneration：断线重连后过期请求不得写入新会话缓存。
+  * 提交按 provider 分组进行 —— 快的提供商先落地，不等慢的。
+  */
+ 
+-import { useCallback, useRef, useState } from 'react';
++import { useCallback, useEffect, useRef, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import { captureQuotaCacheGeneration, commitIfQuotaCacheCurrent } from '@/stores';
+ import { getStatusFromError } from '@/utils/quota';
+@@ -32,11 +33,19 @@ export function useQuotaBatchLoader() {
+   const [batchLoading, setBatchLoading] = useState(false);
+   const loadingRef = useRef(false);
+   const requestIdRef = useRef(0);
++  // Targets asked for while a batch was running, by type and cache key, so each is read once.
++  const queuedRef = useRef(new Map<string, QuotaFileEntry>());
++  const loadRef = useRef<(targets: QuotaFileEntry[]) => Promise<void>>(async () => {});
+ 
+   const loadQuota = useCallback(
+     async (targets: QuotaFileEntry[]) => {
+-      if (loadingRef.current) return;
+       if (targets.length === 0) return;
++      if (loadingRef.current) {
++        targets.forEach((entry) =>
++          queuedRef.current.set(`${entry.type}:${getQuotaCacheKey(entry.file)}`, entry)
++        );
++        return;
++      }
+       loadingRef.current = true;
+       const requestId = ++requestIdRef.current;
+       const cacheGeneration = captureQuotaCacheGeneration();
+@@ -119,11 +128,17 @@ export function useQuotaBatchLoader() {
+         if (requestId === requestIdRef.current) {
+           setBatchLoading(false);
+           loadingRef.current = false;
++          const queued = [...queuedRef.current.values()];
++          queuedRef.current.clear();
++          if (queued.length > 0) void loadRef.current(queued);
+         }
+       }
+     },
+     [t]
+   );
++  useEffect(() => {
++    loadRef.current = loadQuota;
++  }, [loadQuota]);
+ 
+   return { batchLoading, loadQuota };
+ }
 diff --git a/src/features/quota/layoutHint.ts b/src/features/quota/layoutHint.ts
 new file mode 100644
 index 00000000..ece324db
@@ -12411,11 +12474,11 @@ index 00000000..ece324db
 +}
 diff --git a/src/features/quota/ledger/QuotaLedger.module.scss b/src/features/quota/ledger/QuotaLedger.module.scss
 new file mode 100644
-index 00000000..370f22c1
+index 00000000..8459026a
 --- /dev/null
 +++ b/src/features/quota/ledger/QuotaLedger.module.scss
-@@ -0,0 +1,431 @@
-+/* Ledger tables under the pool charts, one card per provider. */
+@@ -0,0 +1,532 @@
++/* Ledger tables, one card per provider; compact inside the pool panel. */
 +
 +.ledger {
 +  display: flex;
@@ -12846,14 +12909,115 @@ index 00000000..370f22c1
 +    display: none;
 +  }
 +}
++
++/* Inside the pool panel: no card of its own, smaller type, tighter rows. */
++.ledger[data-compact] {
++  gap: 4px;
++
++  .group {
++    padding: 0;
++    border-radius: 0;
++    background: none;
++  }
++
++  .group + .group {
++    border-top: 1px solid var(--border-color);
++  }
++
++  .groupHead {
++    gap: 4px 24px;
++    padding: 12px 0 6px;
++  }
++
++  .groupIcon {
++    width: 16px;
++    height: 16px;
++  }
++
++  .groupName {
++    font-size: 15px;
++  }
++
++  .groupCount,
++  .groupReset,
++  .groupStat {
++    font-size: 13px;
++  }
++
++  .collapse {
++    font-size: 12.5px;
++  }
++
++  .row {
++    column-gap: 20px;
++    padding: 8px 0;
++    border-top-color: color-mix(in srgb, var(--border-color) 55%, transparent);
++  }
++
++  .headRow {
++    padding: 0 0 6px;
++    font-size: 12px;
++  }
++
++  .credential {
++    gap: 2px;
++  }
++
++  .credName,
++  .nameInput {
++    font-size: 14px;
++  }
++
++  .nameInput {
++    height: 26px;
++  }
++
++  .credMeta {
++    font-size: 12px;
++  }
++
++  .metaIcon {
++    width: 12px;
++    height: 12px;
++  }
++
++  .cell {
++    gap: 4px;
++  }
++
++  .cellValue {
++    font-size: 13.5px;
++  }
++
++  .lowTag,
++  .cellReset,
++  .rowError,
++  .resets {
++    font-size: 12px;
++  }
++
++  .track {
++    height: 3px;
++  }
++
++  .resetLine .iconButton {
++    width: 26px;
++    height: 26px;
++  }
++
++  .iconButton {
++    width: 30px;
++    height: 30px;
++  }
++}
 diff --git a/src/features/quota/ledger/QuotaLedger.tsx b/src/features/quota/ledger/QuotaLedger.tsx
 new file mode 100644
-index 00000000..9aeba22a
+index 00000000..cef947be
 --- /dev/null
 +++ b/src/features/quota/ledger/QuotaLedger.tsx
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,574 @@
 +/**
-+ * Ledger: one table per provider under the pool charts. Each row is a credential with its two
++ * Ledger: one table per provider, inside the pool panel (compact) or on its own. Each row is a credential with its two
 + * main limits, its banked resets, and actions. Providers without a ledger keep their cards.
 + */
 +
@@ -12861,8 +13025,6 @@ index 00000000..9aeba22a
 +import { useTranslation } from 'react-i18next';
 +import {
 +  IconAlertTriangle,
-+  IconChevronDown,
-+  IconChevronUp,
 +  IconRefreshCw,
 +  IconTimer,
 +  IconPencil,
@@ -12871,7 +13033,13 @@ index 00000000..9aeba22a
 +import { GlimmSweep } from '@/components/ui/GlimmSweep';
 +import { glimmPaletteFor } from '@/components/ui/glimmPalettes';
 +import { useNow } from '@/hooks/useNow';
-+import type { AuthFileItem, ClaudeQuotaState, CodexQuotaState, ResolvedTheme } from '@/types';
++import type {
++  AuthFileItem,
++  ClaudeQuotaState,
++  CodexQuotaState,
++  DevinQuotaState,
++  ResolvedTheme,
++} from '@/types';
 +import { authFilesApi } from '@/services/api';
 +import { useNotificationStore } from '@/stores';
 +import { parseIsoToMs } from '@/utils/quota';
@@ -12897,7 +13065,7 @@ index 00000000..9aeba22a
 +
 +const DAY_MS = 86_400_000;
 +
-+type LedgerQuota = ClaudeQuotaState | CodexQuotaState;
++type LedgerQuota = ClaudeQuotaState | CodexQuotaState | DevinQuotaState;
 +
 +export interface QuotaLedgerProps {
 +  entries: QuotaFileEntry[];
@@ -12914,6 +13082,8 @@ index 00000000..9aeba22a
 +   * layout. They are this same ledger's rows with their words hidden.
 +   */
 +  placeholder?: Partial<Record<LedgerProvider, number>>;
++  /** Tighter rows and no card around each group, for use inside the pool panel. */
++  compact?: boolean;
 +}
 +
 +/** A row whose read has not landed has no numbers yet, so it shows ghost cells. */
@@ -12929,7 +13099,7 @@ index 00000000..9aeba22a
 +  })).filter((group) => group.entries.length > 0 || (group.ghostRows ?? 0) > 0);
 +
 +  return (
-+    <div className={styles.ledger}>
++    <div className={styles.ledger} data-compact={props.compact || undefined}>
 +      {groups.map((group) => (
 +        <LedgerGroup key={group.provider} {...props} {...group} />
 +      ))}
@@ -12943,7 +13113,6 @@ index 00000000..9aeba22a
 +  const { provider, entries, quotaFor, resolvedTheme, ghostRows } = props;
 +  const { t, i18n } = useTranslation();
 +  const nowMs = useNow();
-+  const [collapsed, setCollapsed] = useState(false);
 +  const quotas = entries.map((entry) => quotaFor(entry) as LedgerQuota | undefined);
 +  const columns = ledgerColumns(provider, quotas);
 +  // Any row still without numbers gets the glimm band over the table, like the pool panels.
@@ -13032,60 +13201,49 @@ index 00000000..9aeba22a
 +            </span>
 +          </span>
 +        )}
-+        <button
-+          type="button"
-+          className={styles.collapse}
-+          onClick={() => setCollapsed((value) => !value)}
-+          aria-expanded={!collapsed}
-+        >
-+          {t(collapsed ? 'quota_ledger.expand' : 'quota_ledger.collapse')}
-+          {collapsed ? <IconChevronDown size={14} /> : <IconChevronUp size={14} />}
-+        </button>
 +      </header>
 +
-+      {!collapsed && (
-+        <div className={styles.table} role="table">
-+          <div className={`${styles.row} ${styles.headRow}`} role="row">
-+            <span role="columnheader">{t('quota_ledger.credential')}</span>
-+            {columns.map((column) => (
-+              <span key={column.id} role="columnheader">
-+                {named ? (
-+                  columnLabel(column)
-+                ) : (
-+                  <span className={styles.ghostText}>{t('quota_ledger.credential')}</span>
-+                )}
-+              </span>
-+            ))}
-+            <span role="columnheader">{t('quota_ledger.resets')}</span>
-+            <span role="columnheader" className={styles.srOnly}>
-+              {t('quota_ledger.actions')}
++      <div className={styles.table} role="table">
++        <div className={`${styles.row} ${styles.headRow}`} role="row">
++          <span role="columnheader">{t('quota_ledger.credential')}</span>
++          {columns.map((column) => (
++            <span key={column.id} role="columnheader">
++              {named ? (
++                columnLabel(column)
++              ) : (
++                <span className={styles.ghostText}>{t('quota_ledger.credential')}</span>
++              )}
 +            </span>
-+          </div>
-+          {ghostRows !== undefined
-+            ? Array.from({ length: ghostRows }, (_, index) => (
-+                <LedgerGhostRow key={index} provider={provider} columns={columns} />
-+              ))
-+            : entries.map((entry, index) => (
-+                <LedgerRow
-+                  key={getQuotaCacheKey(entry.file)}
-+                  {...props}
-+                  entry={entry}
-+                  quota={quotas[index]}
-+                  columns={columns}
-+                  icon={icon}
-+                  nowMs={nowMs}
-+                />
-+              ))}
-+          {reading && (
-+            <GlimmSweep
-+              palette={glimmPaletteFor(provider)}
-+              cell={3}
-+              bandTight={30}
-+              className={styles.glimm}
-+            />
-+          )}
++          ))}
++          <span role="columnheader">{t('quota_ledger.resets')}</span>
++          <span role="columnheader" className={styles.srOnly}>
++            {t('quota_ledger.actions')}
++          </span>
 +        </div>
-+      )}
++        {ghostRows !== undefined
++          ? Array.from({ length: ghostRows }, (_, index) => (
++              <LedgerGhostRow key={index} provider={provider} columns={columns} />
++            ))
++          : entries.map((entry, index) => (
++              <LedgerRow
++                key={getQuotaCacheKey(entry.file)}
++                {...props}
++                entry={entry}
++                quota={quotas[index]}
++                columns={columns}
++                icon={icon}
++                nowMs={nowMs}
++              />
++            ))}
++        {reading && (
++          <GlimmSweep
++            palette={glimmPaletteFor(provider)}
++            cell={3}
++            bandTight={30}
++            className={styles.glimm}
++          />
++        )}
++      </div>
 +    </section>
 +  );
 +}
@@ -13178,7 +13336,10 @@ index 00000000..9aeba22a
 +  const observedMs =
 +    provider === 'claude'
 +      ? parseIsoToMs((quota as ClaudeQuotaState | undefined)?.observedAt)
-+      : null;
++      : provider === 'devin'
++        ? ((quota as DevinQuotaState | undefined)?.observedAtMs ?? null)
++        : null;
++  const plan = provider === 'devin' ? (quota as DevinQuotaState | undefined)?.plan : null;
 +  const meta = observedMs
 +    ? nowMs - observedMs < 60_000
 +      ? t('quota_ledger.just_now')
@@ -13217,7 +13378,7 @@ index 00000000..9aeba22a
 +          },
 +        });
 +      });
-+  } else {
++  } else if (provider === 'codex') {
 +    const codex = quota as CodexQuotaState | undefined;
 +    const credits = (codex?.rateLimitResetCredits ?? []).filter(
 +      (credit) => credit.status !== 'used'
@@ -13297,6 +13458,7 @@ index 00000000..9aeba22a
 +        <span className={styles.credMeta}>
 +          {icon && <img src={icon} alt="" className={styles.metaIcon} />}
 +          {t(`quota_ledger.provider_${provider}`)}
++          {plan && ` · ${plan}`}
 +          {meta && ` · ${meta}`}
 +        </span>
 +      </span>
@@ -13430,20 +13592,20 @@ index 00000000..9aeba22a
 +}
 diff --git a/src/features/quota/ledger/ledgerModel.ts b/src/features/quota/ledger/ledgerModel.ts
 new file mode 100644
-index 00000000..6160eca5
+index 00000000..0c656548
 --- /dev/null
 +++ b/src/features/quota/ledger/ledgerModel.ts
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,144 @@
 +/**
-+ * Ledger rows: Claude and Codex accounts as table rows, two limit columns per provider.
++ * Ledger rows: Claude, Codex and Devin accounts as table rows, two limit columns per provider.
 + * Pure, with the clock passed in, so tests/quotaLedgerModel.test.ts can drive it.
 + */
 +
-+import type { ClaudeQuotaState, CodexQuotaState } from '@/types';
++import type { ClaudeQuotaState, CodexQuotaState, DevinQuotaState } from '@/types';
 +
-+export type LedgerProvider = 'claude' | 'codex';
++export type LedgerProvider = 'claude' | 'codex' | 'devin';
 +
-+export const LEDGER_PROVIDERS: readonly LedgerProvider[] = ['claude', 'codex'];
++export const LEDGER_PROVIDERS: readonly LedgerProvider[] = ['claude', 'codex', 'devin'];
 +
 +export const isLedgerEntry = (entry: { type: string }): boolean =>
 +  (LEDGER_PROVIDERS as readonly string[]).includes(entry.type);
@@ -13452,13 +13614,46 @@ index 00000000..6160eca5
 +const PREFERRED_COLUMNS: Record<LedgerProvider, string[]> = {
 +  claude: ['seven-day', 'seven-day-fable', 'five-hour'],
 +  codex: ['five-hour', 'weekly', 'monthly'],
++  devin: ['weekly', 'daily'],
 +};
 +
 +export const LEDGER_COLUMN_COUNT = 2;
 +export const LOW_LEFT_PERCENT = 20;
 +
-+type LedgerQuota = ClaudeQuotaState | CodexQuotaState;
-+type LedgerWindow = LedgerQuota['windows'][number];
++type LedgerQuota = ClaudeQuotaState | CodexQuotaState | DevinQuotaState;
++
++/** One limit window, whichever way its provider reports it. */
++interface LedgerWindow {
++  id: string;
++  label: string;
++  labelKey?: string;
++  left: number | null;
++  resetAtMs: number | null;
++}
++
++/** Claude and Codex report percent used; Devin reports percent remaining and has no labels. */
++const ledgerWindows = (quota: LedgerQuota | undefined): LedgerWindow[] =>
++  (quota?.windows ?? []).map((window) => {
++    if ('remainingPercent' in window) {
++      return {
++        id: window.id,
++        label: window.label ?? window.id,
++        labelKey: `devin_quota.${window.id}`,
++        left: window.remainingPercent,
++        resetAtMs: window.resetAtMs,
++      };
++    }
++    return {
++      id: window.id,
++      label: window.label,
++      labelKey: window.labelKey,
++      left:
++        window.usedPercent === null || window.usedPercent === undefined
++          ? null
++          : 100 - window.usedPercent,
++      resetAtMs: window.resetAtMs ?? null,
++    };
++  });
 +
 +export interface LedgerColumn {
 +  id: string;
@@ -13481,7 +13676,7 @@ index 00000000..6160eca5
 +): LedgerColumn[] => {
 +  const seen = new Map<string, LedgerWindow>();
 +  quotas.forEach((quota) =>
-+    quota?.windows?.forEach((window) => {
++    ledgerWindows(quota).forEach((window) => {
 +      if (!seen.has(window.id) && !window.id.startsWith('code-review')) seen.set(window.id, window);
 +    })
 +  );
@@ -13491,7 +13686,11 @@ index 00000000..6160eca5
 +  if (ids.length === 0) ids.push(...PREFERRED_COLUMNS[provider].slice(0, LEDGER_COLUMN_COUNT));
 +  return ids.map((id) => {
 +    const window = seen.get(id);
-+    return { id, label: window?.label ?? id, labelKey: window?.labelKey };
++    return {
++      id,
++      label: window?.label ?? id,
++      labelKey: window?.labelKey ?? (provider === 'devin' ? `devin_quota.${id}` : undefined),
++    };
 +  });
 +};
 +
@@ -13502,11 +13701,11 @@ index 00000000..6160eca5
 +  nowMs: number
 +): LedgerCell | null => {
 +  if (quota?.status !== 'success' && !(quota?.windows?.length ?? 0)) return null;
-+  const window = quota?.windows?.find((item) => item.id === columnId);
-+  if (!window || window.usedPercent === null || window.usedPercent === undefined) return null;
-+  const resetAtMs = window.resetAtMs ?? null;
++  const window = ledgerWindows(quota).find((item) => item.id === columnId);
++  if (!window || window.left === null) return null;
++  const resetAtMs = window.resetAtMs;
 +  const expired = resetAtMs !== null && resetAtMs <= nowMs;
-+  const left = expired ? 100 : Math.round(clampPercent(100 - window.usedPercent));
++  const left = expired ? 100 : Math.round(clampPercent(window.left));
 +  return { left, resetAtMs: expired ? null : resetAtMs, low: left <= LOW_LEFT_PERCENT };
 +};
 +
@@ -14233,10 +14432,10 @@ index 00000000..297c53df
 +}
 diff --git a/src/features/quota/pool/PoolChart.tsx b/src/features/quota/pool/PoolChart.tsx
 new file mode 100644
-index 00000000..066860dc
+index 00000000..4edb0910
 --- /dev/null
 +++ b/src/features/quota/pool/PoolChart.tsx
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,421 @@
 +import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 +import { useTranslation } from 'react-i18next';
 +import {
@@ -14260,9 +14459,6 @@ index 00000000..066860dc
 +/** Recorded history is drawn denser than the projection, so the two read apart at a glance. */
 +const RECORDED_LEVEL = 0.5;
 +const PROJECTED_LEVEL = 0.25;
-+/** Several overlapping areas stay readable only when each is sparser. */
-+const STACKED_RECORDED_LEVEL = 0.3;
-+const STACKED_PROJECTED_LEVEL = 0.14;
 +/** The provider colour, dimmed so a big filled area stays background. */
 +const FILL_COLOR = 'color-mix(in oklab, var(--pool-line) 55%, transparent)';
 +
@@ -14359,6 +14555,20 @@ index 00000000..066860dc
 +
 +  const toXY = (point: PoolPoint) => ({ x: x(point.t), y: y(point.pool) });
 +  const recordedRuns = useMemo(() => lines.map((line) => splitAtGaps(line.recorded)), [lines]);
++  /**
++   * Fill order when several providers share the chart: highest average level at the back. Each
++   * fill paints the chart background under its dither, so it knocks out the fills behind it and
++   * every band between two lines carries one provider's colour.
++   */
++  const fillOrder = useMemo(() => {
++    const average = (line: PoolChartSeries) => {
++      const points = [...line.recorded, ...line.projected];
++      return points.reduce((sum, point) => sum + point.pool, 0) / Math.max(1, points.length);
++    };
++    return lines
++      .map((line, index) => ({ line, index, average: average(line) }))
++      .sort((a, b) => b.average - a.average);
++  }, [lines]);
 +
 +  const areaFor = (points: PoolPoint[]) => {
 +    if (points.length < 2) return '';
@@ -14430,8 +14640,6 @@ index 00000000..066860dc
 +  const tooltipLeft = hoverT === null ? 0 : Math.min(x(hoverT), plotRight);
 +  const tooltipFlips = tooltipLeft > width * 0.62;
 +  const midValue = yMax / 2;
-+  const recordedLevel = stacked ? STACKED_RECORDED_LEVEL : RECORDED_LEVEL;
-+  const projectedLevel = stacked ? STACKED_PROJECTED_LEVEL : PROJECTED_LEVEL;
 +  const empties = isLevel
 +    ? lines.flatMap((line) =>
 +        line.emptyAt !== null && line.emptyAt >= startMs && line.emptyAt <= endMs
@@ -14504,24 +14712,27 @@ index 00000000..066860dc
 +
 +        <g clipPath={`url(#${clipId})`}>
 +          {/* Every fill first, then every line, so no area hides another provider's line. */}
-+          {lines.map((line, index) => (
++          {fillOrder.map(({ line, index }) => (
 +            <g key={line.provider} className={styles.series} data-provider={line.provider}>
 +              {recordedRuns[index].map((run) => (
-+                <DitherArea
-+                  key={run[0].t}
-+                  id={`${fillId}-${line.provider}-r${run[0].t}`}
-+                  d={areaFor(run)}
-+                  plot={plot}
-+                  color={FILL_COLOR}
-+                  level={recordedLevel}
-+                />
++                <g key={run[0].t}>
++                  {stacked && <path className={styles.knockout} d={areaFor(run)} />}
++                  <DitherArea
++                    id={`${fillId}-${line.provider}-r${run[0].t}`}
++                    d={areaFor(run)}
++                    plot={plot}
++                    color={FILL_COLOR}
++                    level={RECORDED_LEVEL}
++                  />
++                </g>
 +              ))}
++              {stacked && <path className={styles.knockout} d={areaFor(line.projected)} />}
 +              <DitherArea
 +                id={`${fillId}-${line.provider}-p`}
 +                d={areaFor(line.projected)}
 +                plot={plot}
 +                color={FILL_COLOR}
-+                level={projectedLevel}
++                level={PROJECTED_LEVEL}
 +              />
 +            </g>
 +          ))}
@@ -15150,10 +15361,10 @@ index 00000000..603a6841
 +}
 diff --git a/src/features/quota/pool/QuotaPool.module.scss b/src/features/quota/pool/QuotaPool.module.scss
 new file mode 100644
-index 00000000..08d5783c
+index 00000000..afe8df3a
 --- /dev/null
 +++ b/src/features/quota/pool/QuotaPool.module.scss
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,586 @@
 +@use '../../../styles/mixins' as *;
 +
 +/* Pooled quota charts: one card per provider under a shared control row. */
@@ -15373,7 +15584,6 @@ index 00000000..08d5783c
 +
 +/* Anything drawn for one provider inside a panel that holds several. */
 +.series,
-+.providerCell,
 +.refillTinted {
 +  &[data-provider='claude'] {
 +    --pool-line: var(--pool-claude);
@@ -15388,6 +15598,36 @@ index 00000000..08d5783c
 +  }
 +}
 +
++.ledgerCard {
++  min-width: 0;
++  padding: 16px 20px 8px;
++  border-radius: 14px;
++  background: var(--bg-primary);
++
++  .panelTitle {
++    padding-bottom: 2px;
++  }
++}
++
++.collapseButton {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  margin-left: auto;
++  border: 0;
++  background: none;
++  color: var(--text-tertiary);
++  font: inherit;
++  font-size: 12.5px;
++  cursor: pointer;
++  transition: color var(--dur-hover) var(--ease-out-strong);
++
++  &:hover,
++  &:focus-visible {
++    color: var(--text-primary);
++  }
++}
++
 +.iconStack {
 +  display: inline-flex;
 +  align-items: center;
@@ -15395,90 +15635,6 @@ index 00000000..08d5783c
 +  img + img {
 +    margin-left: -5px;
 +    box-shadow: 0 0 0 2px var(--bg-primary);
-+  }
-+}
-+
-+.providerGrid {
-+  display: grid;
-+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-+  gap: 10px;
-+  margin-top: 14px;
-+}
-+
-+.providerCell {
-+  display: flex;
-+  flex-direction: column;
-+  gap: 8px;
-+  min-width: 0;
-+  padding: 12px 14px;
-+  border-radius: 10px;
-+  background: color-mix(in oklab, var(--pool-line) 6%, var(--bg-primary));
-+  box-shadow:
-+    inset 2px 0 0 var(--pool-line),
-+    inset 0 0 0 1px color-mix(in oklab, var(--pool-line) 10%, transparent);
-+}
-+
-+.providerHead {
-+  display: flex;
-+  align-items: center;
-+  gap: 7px;
-+  min-width: 0;
-+
-+  img {
-+    width: 15px;
-+    height: 15px;
-+    border-radius: 3px;
-+  }
-+}
-+
-+.providerName {
-+  color: var(--text-primary);
-+  font-size: 13.5px;
-+  font-weight: 500;
-+}
-+
-+.providerState {
-+  color: var(--text-tertiary);
-+  font-size: 13px;
-+  padding: 10px 0;
-+}
-+
-+.totalCompact {
-+  display: flex;
-+  align-items: baseline;
-+  gap: 6px;
-+  color: var(--text-tertiary);
-+  font-size: 12.5px;
-+
-+  strong {
-+    color: var(--text-primary);
-+    font-size: 28px;
-+    font-weight: 500;
-+    font-variant-numeric: tabular-nums;
-+    letter-spacing: -0.03em;
-+    line-height: 1.1;
-+  }
-+}
-+
-+.statsCompact {
-+  display: grid;
-+  grid-template-columns: repeat(3, minmax(0, auto));
-+  justify-content: start;
-+  gap: 4px 20px;
-+  margin: 0;
-+
-+  dt {
-+    color: var(--text-tertiary);
-+    font-size: 11.5px;
-+  }
-+
-+  dd {
-+    margin: 1px 0 0;
-+    color: var(--text-primary);
-+    font-size: 12.5px;
-+    font-weight: 500;
-+    font-variant-numeric: tabular-nums;
-+    white-space: nowrap;
 +  }
 +}
 +
@@ -15790,12 +15946,17 @@ index 00000000..08d5783c
 +    transition: none;
 +  }
 +}
++
++/* Paints the chart background under a fill in the combined chart, hiding the fills behind it. */
++.knockout {
++  fill: var(--bg-primary);
++}
 diff --git a/src/features/quota/pool/QuotaPoolSection.tsx b/src/features/quota/pool/QuotaPoolSection.tsx
 new file mode 100644
-index 00000000..2781f36a
+index 00000000..4bd202dc
 --- /dev/null
 +++ b/src/features/quota/pool/QuotaPoolSection.tsx
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,809 @@
 +import { useEffect, useMemo, useState } from 'react';
 +import type { ReactNode } from 'react';
 +import { useTranslation } from 'react-i18next';
@@ -15855,6 +16016,7 @@ index 00000000..2781f36a
 +import { CreditsPanel } from './CreditsPanel';
 +import { CodexResetNotice } from './CodexResetNotice';
 +import { GlimmSweep } from '@/components/ui/GlimmSweep';
++import { IconChevronDown, IconChevronUp } from '@/components/ui/icons';
 +import { glimmPaletteFor } from '@/components/ui/glimmPalettes';
 +import { PoolLoading, PoolReadFailed } from './PoolStates';
 +import stateStyles from './PoolStates.module.scss';
@@ -15923,6 +16085,8 @@ index 00000000..2781f36a
 +   * They are the same panels the loaded section renders, so the page does not jump.
 +   */
 +  placeholder?: PoolPlaceholder[];
++  /** The account table, drawn in its own card under the charts. */
++  ledger?: ReactNode;
 +}
 +
 +export function QuotaPoolSection(props: QuotaPoolSectionProps) {
@@ -15936,6 +16100,7 @@ index 00000000..2781f36a
 +    onRefresh,
 +    refreshDisabled,
 +    placeholder,
++    ledger,
 +  } = props;
 +  const { t, i18n } = useTranslation();
 +  const nowMs = useNow();
@@ -15947,6 +16112,7 @@ index 00000000..2781f36a
 +  // Stays null on a stock server, which has no collector.
 +  const [serverHistory, setServerHistory] = useState<ServerQuotaHistory | null>(null);
 +  const [weekOffset, setWeekOffset] = useState(0);
++  const [ledgerOpen, setLedgerOpen] = useState(true);
 +  // What each panel looked like last time; read once so a panel keeps its size while it loads.
 +  const [layoutHint] = useState(readLayoutHint);
 +
@@ -16063,7 +16229,7 @@ index 00000000..2781f36a
 +      const noticeKnown = provider !== 'codex' || codexResets.settled;
 +      const notice = provider === 'codex' && codexHasNotice;
 +      if (!noticeKnown) return;
-+      if (provider === 'codex' && included.some((row) => row.credits)) {
++      if (provider === 'codex' && accounts.length === 0 && included.some((row) => row.credits)) {
 +        looks.codex = { kind: 'credits', bars: 0, notice };
 +      } else if (accounts.length > 0) {
 +        looks[provider] = {
@@ -16181,8 +16347,8 @@ index 00000000..2781f36a
 +    />
 +  );
 +
-+  const stats = (view: ProviderView, compact = false) => (
-+    <dl className={compact ? styles.statsCompact : styles.stats}>
++  const stats = (view: ProviderView) => (
++    <dl className={styles.stats}>
 +      <div>
 +        <dt>{t('quota_pool.pool_empty')}</dt>
 +        <dd>
@@ -16197,33 +16363,31 @@ index 00000000..2781f36a
 +          )}
 +        </dd>
 +      </div>
-+      {!compact && (
-+        <div>
-+          <dt>{t('quota_pool.first_empty')}</dt>
-+          <dd>
-+            {view.canProject && view.lookahead.firstEmpty ? (
-+              <>
-+                <span className={styles.statName} data-sensitive title={view.firstEmptyName}>
-+                  {view.firstEmptyName}
-+                </span>{' '}
-+                {view.lookahead.firstEmpty.t <= nowMs
-+                  ? t('quota_pool.empty_now')
-+                  : t('quota_pool.in', {
-+                      time: formatDuration(view.lookahead.firstEmpty.t - nowMs),
-+                    })}
-+              </>
-+            ) : (
-+              <span className={styles.muted}>–</span>
-+            )}
-+          </dd>
-+        </div>
-+      )}
++      <div>
++        <dt>{t('quota_pool.first_empty')}</dt>
++        <dd>
++          {view.canProject && view.lookahead.firstEmpty ? (
++            <>
++              <span className={styles.statName} data-sensitive title={view.firstEmptyName}>
++                {view.firstEmptyName}
++              </span>{' '}
++              {view.lookahead.firstEmpty.t <= nowMs
++                ? t('quota_pool.empty_now')
++                : t('quota_pool.in', {
++                    time: formatDuration(view.lookahead.firstEmpty.t - nowMs),
++                  })}
++            </>
++          ) : (
++            <span className={styles.muted}>–</span>
++          )}
++        </dd>
++      </div>
 +      <div>
 +        <dt>{t('quota_pool.next_reset')}</dt>
 +        <dd>
 +          {view.nextReset ? (
 +            <>
-+              {`+${Math.round(compact ? view.nextReset.gain / Math.max(1, view.accounts.length) : view.nextReset.gain)}%`}{' '}
++              {`+${Math.round(view.nextReset.gain)}%`}{' '}
 +              <span className={styles.statTime}>{formatMoment(view.nextReset.t)}</span>
 +            </>
 +          ) : (
@@ -16237,7 +16401,7 @@ index 00000000..2781f36a
 +          {view.measuredBurn === null ? (
 +            <span className={styles.muted}>–</span>
 +          ) : (
-+            `${(compact ? view.measuredBurn / Math.max(1, view.accounts.length) : view.measuredBurn).toFixed(1)}%/h`
++            `${view.measuredBurn.toFixed(1)}%/h`
 +          )}
 +        </dd>
 +      </div>
@@ -16365,7 +16529,7 @@ index 00000000..2781f36a
 +  };
 +
 +  /**
-+   * Every provider in one panel: a row of per-provider figures, one set of bars with a segment
++   * Every provider in one panel: the account table, one set of bars with a segment
 +   * per account, and one chart with a line per provider. Providers hold different allowances,
 +   * so each line is its pool as a share of its own capacity, on one 0 to 100% axis.
 +   */
@@ -16456,51 +16620,6 @@ index 00000000..2781f36a
 +        <RevealOnArrival waiting={allWaiting || allFailed} provider={lead.provider}>
 +          {!(allWaiting || allFailed) && (
 +            <>
-+              <div className={styles.providerGrid}>
-+                {views.map((view) => (
-+                  <div
-+                    key={view.provider}
-+                    className={styles.providerCell}
-+                    data-provider={view.provider}
-+                  >
-+                    <div className={styles.providerHead}>
-+                      <i className={styles.swatch} />
-+                      <img src={view.icon} alt="" />
-+                      <span className={styles.providerName}>{view.label}</span>
-+                      <span className={styles.muted}>
-+                        {t('quota_pool.account_count', { count: view.accountCount })}
-+                      </span>
-+                    </div>
-+                    {view.waiting ? (
-+                      <div className={styles.providerState}>{t('quota_pool.reading')}</div>
-+                    ) : view.failed ? (
-+                      <div className={styles.providerState} title={view.failMessage}>
-+                        {t('quota_pool.read_failed_title')}
-+                      </div>
-+                    ) : (
-+                      <>
-+                        <div className={styles.totalCompact}>
-+                          <strong>
-+                            <DitherNumber
-+                              value={Math.round(view.left / Math.max(1, view.accounts.length))}
-+                              suffix="%"
-+                              locales={locale}
-+                              accent="var(--pool-line)"
-+                            />
-+                          </strong>
-+                          <span>
-+                            {view.accounts.length > 1
-+                              ? t('quota_pool.average_left', { count: view.accounts.length })
-+                              : t('quota_pool.weekly_left')}
-+                          </span>
-+                        </div>
-+                        {stats(view, true)}
-+                      </>
-+                    )}
-+                  </div>
-+                ))}
-+              </div>
-+
 +              <PoolBars
 +                accounts={allAccounts}
 +                nowMs={nowMs}
@@ -16568,8 +16687,10 @@ index 00000000..2781f36a
 +  };
 +
 +  const views = providers.map(viewFor);
-+  // Credits outlast a Codex plan's own limit, so the balance replaces the plan chart.
-+  const onCredits = (view: ProviderView) => view.provider === 'codex' && view.credits.length > 0;
++  // A Codex account with a plan limit joins the pool chart; only a credits-only one gets the
++  // credits chart instead.
++  const onCredits = (view: ProviderView) =>
++    view.provider === 'codex' && view.credits.length > 0 && view.accounts.length === 0;
 +  const planViews = views.filter((view) => !onCredits(view));
 +  const creditViews = views.filter(onCredits);
 +  const combine = tab === 'all' && planViews.length > 1;
@@ -16588,6 +16709,26 @@ index 00000000..2781f36a
 +
 +      {combine ? combinedPanel(planViews) : planViews.map(providerPanel)}
 +      {creditViews.map(creditsPanel)}
++      {ledger && (
++        <section className={styles.ledgerCard}>
++          <header className={styles.panelTitle}>
++            <h2>{t('quota_ledger.title')}</h2>
++            <span className={styles.muted}>
++              {t('quota_pool.account_count', { count: rows.length })}
++            </span>
++            <button
++              type="button"
++              className={styles.collapseButton}
++              onClick={() => setLedgerOpen((open) => !open)}
++              aria-expanded={ledgerOpen}
++            >
++              {t(ledgerOpen ? 'quota_ledger.collapse' : 'quota_ledger.expand')}
++              {ledgerOpen ? <IconChevronUp size={14} /> : <IconChevronDown size={14} />}
++            </button>
++          </header>
++          {ledgerOpen && ledger}
++        </section>
++      )}
 +    </div>
 +  );
 +}
@@ -16974,10 +17115,10 @@ index 00000000..7d58997a
 +  );
 diff --git a/src/features/quota/pool/model.ts b/src/features/quota/pool/model.ts
 new file mode 100644
-index 00000000..8132009e
+index 00000000..5115681d
 --- /dev/null
 +++ b/src/features/quota/pool/model.ts
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,409 @@
 +/**
 + * Pooled quota: adds every account's weekly limit into one number, then projects it forward.
 + *
@@ -17013,10 +17154,11 @@ index 00000000..8132009e
 +
 +const FIVE_HOURS = 5;
 +
-+const WEEKLY_WINDOW_ID: Record<PoolProvider, string> = {
-+  claude: 'seven-day',
-+  codex: 'weekly',
-+  devin: 'weekly',
++/** The long limit each provider pools, in order of preference. Some Codex plans only have a month. */
++const WEEKLY_WINDOW_IDS: Record<PoolProvider, readonly string[]> = {
++  claude: ['seven-day'],
++  codex: ['weekly', 'monthly'],
++  devin: ['weekly'],
 +};
 +
 +/** The short window beside the weekly one: five hours for Claude and Codex, a day for Devin. */
@@ -17112,7 +17254,9 @@ index 00000000..8132009e
 +): PoolAccount | null => {
 +  if (quota?.status !== 'success') return null;
 +  const windows = readWindows(provider, quota);
-+  const weekly = windows.find((window) => window.id === WEEKLY_WINDOW_ID[provider]);
++  const weekly = WEEKLY_WINDOW_IDS[provider]
++    .map((id) => windows.find((window) => window.id === id && window.left !== null))
++    .find((window) => window !== undefined);
 +  if (!weekly || weekly.left === null) return null;
 +
 +  const periodHours =
@@ -18432,7 +18576,7 @@ index 93f30b00..20563eec 100644
      escapeValue: false, // React 已经转义
    },
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
-index 80a14492..656b18ba 100644
+index 80a14492..23f70899 100644
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
 @@ -58,7 +58,7 @@
@@ -18560,7 +18704,7 @@ index 80a14492..656b18ba 100644
            "session_affinity_ttl": "Session Affinity TTL",
            "force_model_prefix": "Force Model Prefix",
            "force_model_prefix_desc": "Unprefixed model requests only use credentials without prefix",
-@@ -1587,6 +1555,82 @@
+@@ -1587,6 +1555,80 @@
        }
      }
    },
@@ -18571,8 +18715,6 @@ index 80a14492..656b18ba 100644
 +    "bars_short": "Session / Daily",
 +    "combined_title": "All providers",
 +    "combined_summary": "Weekly quota left per provider, as a share of each provider's capacity: {{providers}}. Use the left and right arrow keys to read other times.",
-+    "average_left": "avg left across {{count}}",
-+    "weekly_left": "weekly left",
 +    "note_combined": "Each line is a provider's weekly pool as a share of its capacity.",
 +    "note_combined_drain": "Each line is a provider's burn per account.",
 +    "bars_left": "{{percent}}% left",
@@ -18643,7 +18785,7 @@ index 80a14492..656b18ba 100644
    "quota_management": {
      "search_label": "Search accounts",
      "search_placeholder": "Search by filename or email",
-@@ -1599,7 +1643,8 @@
+@@ -1599,7 +1641,8 @@
      "sort_label": "Sort",
      "sort_default": "Default",
      "sort_soonest": "Soonest recovery",
@@ -18653,7 +18795,7 @@ index 80a14492..656b18ba 100644
      "meta_loaded": "{{count}} loaded",
      "meta_attention": "{{count}} need attention",
      "empty_title": "No quota-capable credentials",
-@@ -1692,9 +1737,11 @@
+@@ -1692,9 +1735,11 @@
      "strategy_round_robin": "Round-robin",
      "strategy_weighted_round_robin": "Weighted round-robin",
      "strategy_fill_first": "Fill first",
@@ -18665,7 +18807,7 @@ index 80a14492..656b18ba 100644
      "affinity_label": "Session affinity",
      "affinity_desc": "Requests of one session stick to one credential, failing over when it becomes unavailable.",
      "retry_label": "Failover",
-@@ -1728,171 +1775,6 @@
+@@ -1728,171 +1773,6 @@
      "duration_minutes": "{{count}}m",
      "duration_hours": "{{count}}h"
    },
@@ -18837,7 +18979,7 @@ index 80a14492..656b18ba 100644
    "system_info": {
      "title": "Management Center Info",
      "about_title": "CLI Proxy API Management Center",
-@@ -1943,23 +1825,6 @@
+@@ -1943,23 +1823,6 @@
      "copy_failed": "Copy failed",
      "link_copied": "Link copied to clipboard"
    },
@@ -18861,7 +19003,7 @@ index 80a14492..656b18ba 100644
    "sidebar": {
      "toggle_expand": "Expand sidebar",
      "toggle_collapse": "Collapse sidebar",
-@@ -2083,7 +1948,7 @@
+@@ -2083,7 +1946,7 @@
        "activeCount": "{{active}}/{{total}} active"
      },
      "providerNames": {
@@ -18870,7 +19012,7 @@ index 80a14492..656b18ba 100644
        "meta": "Muse (Meta)",
        "gemini": "Gemini",
        "interactions": "Interactions API",
-@@ -2121,7 +1986,6 @@
+@@ -2121,7 +1984,6 @@
        "detailHint": "{{provider}} is persisted into the matching API key configs by protocol; this view manages them together.",
        "registerLink": "Register here",
        "registerNow": "Register now",
@@ -18878,7 +19020,7 @@ index 80a14492..656b18ba 100644
        "dashboardLink": "Dashboard",
        "emptyRegisterHint": "No configuration yet.",
        "apiKeyHint": "This key is only written to the selected group/protocol config.",
-@@ -2146,8 +2010,8 @@
+@@ -2146,8 +2008,8 @@
        "urlMode": "{{provider}} URL",
        "urlHint": "All URLs use the same API conventions. Saving writes only the endpoint for the current grouped protocol.",
        "urlOptions": {
@@ -18889,7 +19031,7 @@ index 80a14492..656b18ba 100644
          "standard": "Standard URL",
          "direct": "Direct URL",
          "domestic": "China mainland route",
-@@ -2156,8 +2020,8 @@
+@@ -2156,8 +2018,8 @@
          "global": "Global"
        },
        "urlOptionDescriptions": {
@@ -18900,7 +19042,7 @@ index 80a14492..656b18ba 100644
          "domestic": "For users and workloads in mainland China; usually lower latency in mainland networks.",
          "overseas": "For overseas deployments, cross-border access, or workloads that need overseas models.",
          "mainlandChinaRecommended": "Recommended for users and workloads on mainland China networks.",
-@@ -2190,14 +2054,6 @@
+@@ -2190,14 +2052,6 @@
          "openai": "OpenAI Compatible",
          "gemini": "Gemini",
          "codexResponses": "Codex API (Responses)"
@@ -18915,7 +19057,7 @@ index 80a14492..656b18ba 100644
        }
      },
      "status": {
-@@ -2428,5 +2284,36 @@
+@@ -2428,5 +2282,38 @@
      "error": "Binding failed. Please start over.",
      "unsupported": "This backend does not support SIWC binding.",
      "expired": "The binding session expired. Please start over."
@@ -18923,7 +19065,9 @@ index 80a14492..656b18ba 100644
 +  "quota_ledger": {
 +    "provider_claude": "Claude",
 +    "provider_codex": "Codex",
++    "provider_devin": "Devin",
 +    "of_pool": "of {{capacity}}% pool",
++    "title": "Accounts",
 +    "collapse": "Collapse",
 +    "expand": "Expand",
 +    "credential": "Credential",
@@ -36337,7 +36481,7 @@ index f029b636..e68fcbba 100644
 +  }
 +}
 diff --git a/src/styles/themes.scss b/src/styles/themes.scss
-index df560a2c..34db6126 100644
+index df560a2c..9c1eba7c 100644
 --- a/src/styles/themes.scss
 +++ b/src/styles/themes.scss
 @@ -1,243 +1,99 @@
@@ -36628,7 +36772,7 @@ index df560a2c..34db6126 100644
 -  --glass-border: color-mix(in srgb, var(--border-color) 55%, transparent);
 +  --pool-claude: #f48e73;
 +  --pool-codex: #7fadfb;
-+  --pool-devin: #5fd4a8;
++  --pool-devin: #ededed;
 +  --pool-grid: #181818;
 +  --pool-grid-strong: #1f1f1f;
  
@@ -38682,13 +38826,14 @@ index 00000000..3b122fde
 +});
 diff --git a/tests/quotaPoolDevin.test.ts b/tests/quotaPoolDevin.test.ts
 new file mode 100644
-index 00000000..0bdae21f
+index 00000000..c3a928c4
 --- /dev/null
 +++ b/tests/quotaPoolDevin.test.ts
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,93 @@
 +import { describe, expect, test } from 'bun:test';
 +import { poolBarRows } from '../src/features/quota/pool/barRows';
 +import { buildPoolAccount, isPoolProvider } from '../src/features/quota/pool/model';
++import { isLedgerEntry, ledgerCell, ledgerColumns } from '../src/features/quota/ledger/ledgerModel';
 +import type { DevinQuotaState } from '../src/types';
 +
 +const NOW = 1_800_000_000_000;
@@ -38740,6 +38885,42 @@ index 00000000..0bdae21f
 +    const session = poolBarRows([built!], NOW).find((row) => row.window === 'session');
 +    expect(session?.segments[0].timeLeft).toBeCloseTo(0.5);
 +    expect(session?.segments[0].provider).toBe('devin');
++  });
++});
++
++describe('Devin in the ledger', () => {
++  test('sits in the ledger with weekly then daily columns', () => {
++    expect(isLedgerEntry({ type: 'devin' })).toBe(true);
++    const columns = ledgerColumns('devin', [devinQuota(81, 100)]);
++    expect(columns.map((column) => column.id)).toEqual(['weekly', 'daily']);
++    expect(columns[0].labelKey).toBe('devin_quota.weekly');
++  });
++
++  test('reads remaining percent into cells', () => {
++    const cell = ledgerCell(devinQuota(15, 100), 'weekly', NOW);
++    expect(cell?.left).toBe(15);
++    expect(cell?.low).toBe(true);
++    expect(ledgerCell(devinQuota(81, 60, NOW - HOUR), 'daily', NOW)?.left).toBe(100);
++  });
++});
++
++describe('Codex with only a monthly limit', () => {
++  test('pools the monthly window when there is no weekly one', () => {
++    const quota = {
++      status: 'success',
++      windows: [
++        {
++          id: 'monthly',
++          label: 'Monthly',
++          usedPercent: 28,
++          resetAtMs: NOW + 16 * 24 * HOUR,
++          periodHours: 720,
++        },
++      ],
++    } as unknown as Parameters<typeof buildPoolAccount>[3];
++    const built = buildPoolAccount('c', 'codex', 'c', quota, NOW);
++    expect(built?.leftPercent).toBe(72);
++    expect(built?.periodHours).toBe(720);
 +  });
 +});
 diff --git a/tests/quotaPoolModel.test.ts b/tests/quotaPoolModel.test.ts
