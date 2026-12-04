@@ -15953,10 +15953,10 @@ index 00000000..afe8df3a
 +}
 diff --git a/src/features/quota/pool/QuotaPoolSection.tsx b/src/features/quota/pool/QuotaPoolSection.tsx
 new file mode 100644
-index 00000000..4bd202dc
+index 00000000..f209711a
 --- /dev/null
 +++ b/src/features/quota/pool/QuotaPoolSection.tsx
-@@ -0,0 +1,809 @@
+@@ -0,0 +1,814 @@
 +import { useEffect, useMemo, useState } from 'react';
 +import type { ReactNode } from 'react';
 +import { useTranslation } from 'react-i18next';
@@ -16015,6 +16015,7 @@ index 00000000..4bd202dc
 +import { buildCreditAccount, formatCredits, type CreditAccount } from './credits';
 +import { CreditsPanel } from './CreditsPanel';
 +import { CodexResetNotice } from './CodexResetNotice';
++import { UnusedQuotaNotice } from './UnusedQuotaNotice';
 +import { GlimmSweep } from '@/components/ui/GlimmSweep';
 +import { IconChevronDown, IconChevronUp } from '@/components/ui/icons';
 +import { glimmPaletteFor } from '@/components/ui/glimmPalettes';
@@ -16469,6 +16470,8 @@ index 00000000..4bd202dc
 +                sessionLabel={sessionLabelFor([provider])}
 +              />
 +
++              <UnusedQuotaNotice accounts={accounts} nowMs={nowMs} />
++
 +              {provider === 'codex' && (
 +                <CodexResetNotice
 +                  resets={codexResets.resets}
@@ -16627,6 +16630,8 @@ index 00000000..4bd202dc
 +                tinted
 +              />
 +
++              <UnusedQuotaNotice accounts={allAccounts} nowMs={nowMs} />
++
 +              {codexView && (
 +                <CodexResetNotice
 +                  resets={codexResets.resets}
@@ -16765,6 +16770,43 @@ index 00000000..4bd202dc
 +  nextReset: PoolRefill | null;
 +  firstEmptyName: string;
 +  credits: CreditAccount[];
++}
+diff --git a/src/features/quota/pool/UnusedQuotaNotice.tsx b/src/features/quota/pool/UnusedQuotaNotice.tsx
+new file mode 100644
+index 00000000..855bed61
+--- /dev/null
++++ b/src/features/quota/pool/UnusedQuotaNotice.tsx
+@@ -0,0 +1,31 @@
++import { useTranslation } from 'react-i18next';
++import type { PoolAccount } from './model';
++import { formatDuration } from './model';
++import { unusedBeforeReset } from './unusedQuota';
++import styles from './QuotaPool.module.scss';
++
++export interface UnusedQuotaNoticeProps {
++  accounts: PoolAccount[];
++  nowMs: number;
++}
++
++/** Names the accounts whose unused weekly allowance is about to be lost at its reset. */
++export function UnusedQuotaNotice({ accounts, nowMs }: UnusedQuotaNoticeProps) {
++  const { t } = useTranslation();
++  const unused = unusedBeforeReset(accounts, nowMs);
++  if (unused.length === 0) return null;
++  const list = unused
++    .map((item) =>
++      t('quota_pool.unused_item', {
++        name: item.name,
++        left: Math.round(item.leftPercent),
++        in: formatDuration(item.resetAtMs - nowMs),
++      })
++    )
++    .join('; ');
++  return (
++    <p className={styles.resetNote} role="status">
++      {t('quota_pool.unused_lead', { list })}
++    </p>
++  );
 +}
 diff --git a/src/features/quota/pool/barRows.ts b/src/features/quota/pool/barRows.ts
 new file mode 100644
@@ -17596,6 +17638,42 @@ index 00000000..76ad0583
 +    // Storage is blocked. Preferences simply last until reload.
 +  }
 +};
+diff --git a/src/features/quota/pool/unusedQuota.ts b/src/features/quota/pool/unusedQuota.ts
+new file mode 100644
+index 00000000..dd7584eb
+--- /dev/null
++++ b/src/features/quota/pool/unusedQuota.ts
+@@ -0,0 +1,30 @@
++import type { PoolAccount } from './model';
++
++/** Weekly allowance at least this unused is worth a warning. */
++export const UNUSED_LEFT_PERCENT = 20;
++/** How close to the reset the warning starts. */
++export const UNUSED_WITHIN_MS = 48 * 3_600_000;
++
++export interface UnusedQuota {
++  key: string;
++  name: string;
++  leftPercent: number;
++  resetAtMs: number;
++}
++
++/**
++ * Accounts whose weekly limit resets within two days with a fifth or more still unused. What is
++ * left at the reset is lost, so this is the allowance to spend first. Soonest reset first.
++ */
++export function unusedBeforeReset(accounts: PoolAccount[], nowMs: number): UnusedQuota[] {
++  return accounts
++    .flatMap((account) => {
++      const { resetAtMs, leftPercent, periodHours } = account;
++      // Only a weekly window: a monthly plan's reset two days out is not "this week's" allowance.
++      const weekly = periodHours >= 6 * 24 && periodHours <= 8 * 24;
++      if (!weekly || resetAtMs === null || resetAtMs <= nowMs) return [];
++      if (resetAtMs - nowMs > UNUSED_WITHIN_MS || leftPercent < UNUSED_LEFT_PERCENT) return [];
++      return [{ key: account.key, name: account.name, leftPercent, resetAtMs }];
++    })
++    .sort((a, b) => a.resetAtMs - b.resetAtMs);
++}
 diff --git a/src/features/quota/pool/useCodexResets.ts b/src/features/quota/pool/useCodexResets.ts
 new file mode 100644
 index 00000000..ea056dff
@@ -18576,7 +18654,7 @@ index 93f30b00..20563eec 100644
      escapeValue: false, // React 已经转义
    },
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
-index 80a14492..23f70899 100644
+index 80a14492..c017a745 100644
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
 @@ -58,7 +58,7 @@
@@ -18704,7 +18782,7 @@ index 80a14492..23f70899 100644
            "session_affinity_ttl": "Session Affinity TTL",
            "force_model_prefix": "Force Model Prefix",
            "force_model_prefix_desc": "Unprefixed model requests only use credentials without prefix",
-@@ -1587,6 +1555,80 @@
+@@ -1587,6 +1555,82 @@
        }
      }
    },
@@ -18779,13 +18857,15 @@ index 80a14492..23f70899 100644
 +    "reset_type_regular": "regular",
 +    "reset_type_banked": "banked",
 +    "reset_source": "Data from {{name}}",
++    "unused_lead": "Use it or lose it: {{list}}. What is left at the reset is not carried over.",
++    "unused_item": "{{name}} has {{left}}% of its weekly limit left, resetting in {{in}}",
 +    "show_emails": "Show emails",
 +    "hide_emails": "Hide emails"
 +  },
    "quota_management": {
      "search_label": "Search accounts",
      "search_placeholder": "Search by filename or email",
-@@ -1599,7 +1641,8 @@
+@@ -1599,7 +1643,8 @@
      "sort_label": "Sort",
      "sort_default": "Default",
      "sort_soonest": "Soonest recovery",
@@ -18795,7 +18875,7 @@ index 80a14492..23f70899 100644
      "meta_loaded": "{{count}} loaded",
      "meta_attention": "{{count}} need attention",
      "empty_title": "No quota-capable credentials",
-@@ -1692,9 +1735,11 @@
+@@ -1692,9 +1737,11 @@
      "strategy_round_robin": "Round-robin",
      "strategy_weighted_round_robin": "Weighted round-robin",
      "strategy_fill_first": "Fill first",
@@ -18807,7 +18887,7 @@ index 80a14492..23f70899 100644
      "affinity_label": "Session affinity",
      "affinity_desc": "Requests of one session stick to one credential, failing over when it becomes unavailable.",
      "retry_label": "Failover",
-@@ -1728,171 +1773,6 @@
+@@ -1728,171 +1775,6 @@
      "duration_minutes": "{{count}}m",
      "duration_hours": "{{count}}h"
    },
@@ -18979,7 +19059,7 @@ index 80a14492..23f70899 100644
    "system_info": {
      "title": "Management Center Info",
      "about_title": "CLI Proxy API Management Center",
-@@ -1943,23 +1823,6 @@
+@@ -1943,23 +1825,6 @@
      "copy_failed": "Copy failed",
      "link_copied": "Link copied to clipboard"
    },
@@ -19003,7 +19083,7 @@ index 80a14492..23f70899 100644
    "sidebar": {
      "toggle_expand": "Expand sidebar",
      "toggle_collapse": "Collapse sidebar",
-@@ -2083,7 +1946,7 @@
+@@ -2083,7 +1948,7 @@
        "activeCount": "{{active}}/{{total}} active"
      },
      "providerNames": {
@@ -19012,7 +19092,7 @@ index 80a14492..23f70899 100644
        "meta": "Muse (Meta)",
        "gemini": "Gemini",
        "interactions": "Interactions API",
-@@ -2121,7 +1984,6 @@
+@@ -2121,7 +1986,6 @@
        "detailHint": "{{provider}} is persisted into the matching API key configs by protocol; this view manages them together.",
        "registerLink": "Register here",
        "registerNow": "Register now",
@@ -19020,7 +19100,7 @@ index 80a14492..23f70899 100644
        "dashboardLink": "Dashboard",
        "emptyRegisterHint": "No configuration yet.",
        "apiKeyHint": "This key is only written to the selected group/protocol config.",
-@@ -2146,8 +2008,8 @@
+@@ -2146,8 +2010,8 @@
        "urlMode": "{{provider}} URL",
        "urlHint": "All URLs use the same API conventions. Saving writes only the endpoint for the current grouped protocol.",
        "urlOptions": {
@@ -19031,7 +19111,7 @@ index 80a14492..23f70899 100644
          "standard": "Standard URL",
          "direct": "Direct URL",
          "domestic": "China mainland route",
-@@ -2156,8 +2018,8 @@
+@@ -2156,8 +2020,8 @@
          "global": "Global"
        },
        "urlOptionDescriptions": {
@@ -19042,7 +19122,7 @@ index 80a14492..23f70899 100644
          "domestic": "For users and workloads in mainland China; usually lower latency in mainland networks.",
          "overseas": "For overseas deployments, cross-border access, or workloads that need overseas models.",
          "mainlandChinaRecommended": "Recommended for users and workloads on mainland China networks.",
-@@ -2190,14 +2052,6 @@
+@@ -2190,14 +2054,6 @@
          "openai": "OpenAI Compatible",
          "gemini": "Gemini",
          "codexResponses": "Codex API (Responses)"
@@ -19057,7 +19137,7 @@ index 80a14492..23f70899 100644
        }
      },
      "status": {
-@@ -2428,5 +2282,38 @@
+@@ -2428,5 +2284,38 @@
      "error": "Binding failed. Please start over.",
      "unsupported": "This backend does not support SIWC binding.",
      "expired": "The binding session expired. Please start over."
@@ -39200,6 +39280,56 @@ index 00000000..f1b0b314
 +      ],
 +      b: [[5, 50]],
 +    });
++  });
++});
+diff --git a/tests/quotaPoolUnused.test.ts b/tests/quotaPoolUnused.test.ts
+new file mode 100644
+index 00000000..3f1ff8db
+--- /dev/null
++++ b/tests/quotaPoolUnused.test.ts
+@@ -0,0 +1,44 @@
++import { describe, expect, test } from 'bun:test';
++import type { PoolAccount } from '../src/features/quota/pool/model';
++import { unusedBeforeReset } from '../src/features/quota/pool/unusedQuota';
++
++const NOW = 1_800_000_000_000;
++const HOUR = 3_600_000;
++
++const account = (patch: Partial<PoolAccount> & { key: string }): PoolAccount => ({
++  provider: 'claude',
++  name: patch.key,
++  leftPercent: 50,
++  resetAtMs: NOW + 24 * HOUR,
++  periodHours: 168,
++  fiveHourLeft: null,
++  fiveHourResetAtMs: null,
++  ...patch,
++});
++
++describe('unusedBeforeReset', () => {
++  test('names weekly allowance a fifth unused within two days of the reset, soonest first', () => {
++    const found = unusedBeforeReset(
++      [
++        account({ key: 'later', resetAtMs: NOW + 40 * HOUR }),
++        account({ key: 'sooner', resetAtMs: NOW + 3 * HOUR, leftPercent: 20 }),
++      ],
++      NOW
++    );
++    expect(found.map((item) => item.key)).toEqual(['sooner', 'later']);
++  });
++
++  test('leaves out mostly used, far-off, past and non-weekly windows', () => {
++    const found = unusedBeforeReset(
++      [
++        account({ key: 'used', leftPercent: 19 }),
++        account({ key: 'far', resetAtMs: NOW + 49 * HOUR }),
++        account({ key: 'past', resetAtMs: NOW - HOUR }),
++        account({ key: 'unknown', resetAtMs: null }),
++        account({ key: 'monthly', periodHours: 720 }),
++      ],
++      NOW
++    );
++    expect(found).toEqual([]);
 +  });
 +});
 diff --git a/tests/quotaTimelineDst.test.ts b/tests/quotaTimelineDst.test.ts

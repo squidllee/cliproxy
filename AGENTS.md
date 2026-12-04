@@ -40,7 +40,9 @@ Ask these questions (skip any the person already answered):
 | `stock` | Official CLIProxyAPI release binary (version pinned in `fork/UPSTREAM`, SHA-256 verified) and the official panel, which the proxy downloads itself | Nothing extra | First setup, or they want plain upstream |
 | `custom` | Upstream source at the pinned tag plus `fork/server.patch` (adds the `soonest-reset` routing strategy, a background quota collector, quota history, and Codex limit and credit details) and the custom dark panel from `fork/panel.patch` (pooled quota charts and an account ledger). Both are built locally. | git, Go 1.26+, Bun | They want the maintainer's setup |
 
-`fork/CHANGES.md` lists every change in the custom mode. Both modes use the
+`fork/CHANGES.md` lists every change in the custom mode, and
+`fork/BEHAVIOUR.md` lists the fixed values it uses and why they are not
+settings. Both modes use the
 same config template (`config/config.template.yaml`). The only differences are
 `routing.strategy` (`round-robin` for stock, `soonest-reset` for custom) and
 `management.disable-auto-update-panel` (true for custom, so the custom panel

@@ -921,12 +921,239 @@ index 00000000..b3c856d0
 +	}
 +	return time.UnixMilli(int64(number))
 +}
+diff --git a/internal/quotawatch/release.go b/internal/quotawatch/release.go
+new file mode 100644
+index 00000000..4f9b426d
+--- /dev/null
++++ b/internal/quotawatch/release.go
+@@ -0,0 +1,69 @@
++package quotawatch
++
++import (
++	"context"
++	"time"
++
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	// releaseConfirmGap is how far apart the two readings that free a parked account must be. One
++	// reading can be a provider's cached answer; two minutes apart that both show room are not.
++	releaseConfirmGap = 4 * time.Minute
++	// releaseMinSkip is the shortest remaining cooldown worth ending early. A shorter one ends by
++	// itself soon, and the first probe after a provider refusal is not worth racing.
++	releaseMinSkip = 20 * time.Minute
++	// roomAbove is the percent left that counts as room. A window within 1% of full still refuses.
++	roomAbove = 1.0
++)
++
++// parkedRoom is the first reading that showed room while an account was parked.
++type parkedRoom struct {
++	at    time.Time
++	until time.Time
++}
++
++// hasRoom reports whether every window the reading has shows room. A reading with no window
++// says nothing about room.
++func hasRoom(reading coreauth.QuotaReading) bool {
++	windows := 0
++	for _, left := range []*float64{reading.WeeklyLeft, reading.FiveHourLeft} {
++		if left == nil {
++			continue
++		}
++		windows++
++		if *left <= roomAbove {
++			return false
++		}
++	}
++	return windows > 0
++}
++
++// considerRelease ends an account's quota cooldown early when two readings, taken while it was
++// parked and at least releaseConfirmGap apart, both show room. It reports whether it did.
++func (w *Watcher) considerRelease(ctx context.Context, auth *coreauth.Auth, reading coreauth.QuotaReading, now time.Time) bool {
++	manager := w.options.Manager
++	until, parked := manager.AccountQuotaParkedUntil(auth.ID, now)
++	if !parked || until.Sub(now) < releaseMinSkip || !hasRoom(reading) {
++		delete(w.room, auth.ID)
++		return false
++	}
++	first, seen := w.room[auth.ID]
++	if !seen || !first.until.Equal(until) {
++		// A new or longer cooldown started: count readings from it.
++		w.room[auth.ID] = parkedRoom{at: now, until: until}
++		return false
++	}
++	if now.Sub(first.at) < releaseConfirmGap {
++		return false
++	}
++	delete(w.room, auth.ID)
++	if _, _, err := manager.ResetQuota(ctx, auth.ID); err != nil {
++		log.WithField("auth", authLabel(auth)).Warnf("quota early release failed: %v", err)
++		return false
++	}
++	log.WithField("auth", authLabel(auth)).Infof("quota early release: usage shows room again, %s before the cooldown would end", until.Sub(now).Round(time.Minute))
++	return true
++}
+diff --git a/internal/quotawatch/release_test.go b/internal/quotawatch/release_test.go
+new file mode 100644
+index 00000000..a9e43224
+--- /dev/null
++++ b/internal/quotawatch/release_test.go
+@@ -0,0 +1,146 @@
++package quotawatch
++
++import (
++	"context"
++	"net/http"
++	"strconv"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++// parkedClaudeAuth is an account the whole-account quota cooldown skips until until.
++func parkedClaudeAuth(id string, until time.Time, models map[string]*coreauth.ModelState) *coreauth.Auth {
++	auth := claudeAuth(id)
++	auth.Status = coreauth.StatusError
++	auth.Unavailable = true
++	auth.NextRetryAfter = until
++	auth.Quota = coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: until}
++	auth.ModelStates = models
++	return auth
++}
++
++func propagated(until time.Time) *coreauth.ModelState {
++	return &coreauth.ModelState{
++		Status:         coreauth.StatusError,
++		Unavailable:    true,
++		NextRetryAfter: until,
++		Quota:          coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: until},
++	}
++}
++
++func usageServer(used *atomic.Int32) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(`{"five_hour": {"utilization": ` + strconv.Itoa(int(used.Load())) + `, "resets_at": "2030-01-01T00:00:00Z"},
++			"seven_day": {"utilization": 40, "resets_at": "2030-01-01T00:00:00Z"}}`))
++	}
++}
++
++// parkedUntil reports whether the account is still in its quota cooldown at now.
++func parkedUntil(t *testing.T, watcher *Watcher, id string, now time.Time) bool {
++	t.Helper()
++	auth, ok := watcher.options.Manager.GetByID(id)
++	if !ok {
++		t.Fatalf("account %s is gone", id)
++	}
++	return auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
++}
++
++func TestTwoReadingsWithRoomReleaseAParkedAccount(t *testing.T) {
++	start := time.Now().Round(0)
++	until := start.Add(3 * time.Hour)
++	var used atomic.Int32
++	used.Store(30)
++	watcher, _ := newWatcher(t, usageServer(&used),
++		parkedClaudeAuth("one", until, map[string]*coreauth.ModelState{"claude-opus-5-5": propagated(until)}))
++
++	if !parkedUntil(t, watcher, "one", start) {
++		t.Fatal("the test account is not parked")
++	}
++	watcher.Poll(context.Background(), start)
++	if !parkedUntil(t, watcher, "one", start) {
++		t.Fatal("one reading released the account; two are needed")
++	}
++	watcher.Poll(context.Background(), start.Add(Interval))
++	if parkedUntil(t, watcher, "one", start.Add(Interval)) {
++		t.Fatal("two readings with room did not release the account")
++	}
++}
++
++func TestReadingWithoutRoomStartsTheCountOver(t *testing.T) {
++	start := time.Now().Round(0)
++	until := start.Add(3 * time.Hour)
++	var used atomic.Int32
++	used.Store(30)
++	watcher, _ := newWatcher(t, usageServer(&used), parkedClaudeAuth("one", until, nil))
++
++	watcher.Poll(context.Background(), start)
++	used.Store(100)
++	watcher.Poll(context.Background(), start.Add(Interval))
++	used.Store(30)
++	watcher.Poll(context.Background(), start.Add(2*Interval))
++	if !parkedUntil(t, watcher, "one", start.Add(2*Interval)) {
++		t.Fatal("released after a full reading in between; the count should start over")
++	}
++	watcher.Poll(context.Background(), start.Add(3*Interval))
++	if parkedUntil(t, watcher, "one", start.Add(3*Interval)) {
++		t.Fatal("two readings with room in a row did not release the account")
++	}
++}
++
++func TestModelLimitOrShortCooldownKeepsTheAccountParked(t *testing.T) {
++	start := time.Now().Round(0)
++	for _, tt := range []struct {
++		name  string
++		until time.Time
++		model *coreauth.ModelState
++	}{
++		{
++			name:  "a model has its own quota limit",
++			until: start.Add(3 * time.Hour),
++			model: &coreauth.ModelState{
++				Status:         coreauth.StatusError,
++				Unavailable:    true,
++				NextRetryAfter: start.Add(5 * 24 * time.Hour),
++				Quota:          coreauth.QuotaState{Exceeded: true, NextRecoverAt: start.Add(5 * 24 * time.Hour)},
++			},
++		},
++		{name: "the cooldown ends soon by itself", until: start.Add(15 * time.Minute)},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			var used atomic.Int32
++			used.Store(30)
++			models := map[string]*coreauth.ModelState{}
++			if tt.model != nil {
++				models["claude-fable-5-2"] = tt.model
++			}
++			watcher, _ := newWatcher(t, usageServer(&used), parkedClaudeAuth("one", tt.until, models))
++			watcher.Poll(context.Background(), start)
++			watcher.Poll(context.Background(), start.Add(5*time.Minute))
++			watcher.next["one"] = time.Time{}
++			watcher.Poll(context.Background(), start.Add(10*time.Minute))
++			if !parkedUntil(t, watcher, "one", start.Add(10*time.Minute)) {
++				t.Fatal("the account was released")
++			}
++		})
++	}
++}
++
++func TestHasRoom(t *testing.T) {
++	value := func(v float64) *float64 { return &v }
++	for _, tt := range []struct {
++		name    string
++		reading coreauth.QuotaReading
++		want    bool
++	}{
++		{name: "both windows have room", reading: coreauth.QuotaReading{WeeklyLeft: value(60), FiveHourLeft: value(20)}, want: true},
++		{name: "within 1% of full", reading: coreauth.QuotaReading{WeeklyLeft: value(60), FiveHourLeft: value(0.5)}},
++		{name: "no windows", reading: coreauth.QuotaReading{CreditsLeft: value(100)}},
++	} {
++		if got := hasRoom(tt.reading); got != tt.want {
++			t.Errorf("%s: hasRoom = %v, want %v", tt.name, got, tt.want)
++		}
++	}
++}
 diff --git a/internal/quotawatch/watcher.go b/internal/quotawatch/watcher.go
 new file mode 100644
-index 00000000..de2c0218
+index 00000000..e99b9cfc
 --- /dev/null
 +++ b/internal/quotawatch/watcher.go
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,283 @@
 +package quotawatch
 +
 +import (
@@ -991,6 +1218,7 @@ index 00000000..de2c0218
 +	next    map[string]time.Time
 +	retries map[string]int
 +	limited map[string]int
++	room    map[string]parkedRoom
 +	pruned  time.Time
 +}
 +
@@ -999,7 +1227,7 @@ index 00000000..de2c0218
 +	if options.URLs == nil {
 +		options.URLs = map[string]string{"claude": claudeUsageURL, "codex": codexUsageURL}
 +	}
-+	return &Watcher{options: options, next: make(map[string]time.Time), retries: make(map[string]int), limited: make(map[string]int)}
++	return &Watcher{options: options, next: make(map[string]time.Time), retries: make(map[string]int), limited: make(map[string]int), room: make(map[string]parkedRoom)}
 +}
 +
 +// Run reads right away and then until ctx ends. A timer can stop counting while the machine
@@ -1045,6 +1273,7 @@ index 00000000..de2c0218
 +			continue
 +		}
 +		w.options.Readings.Set(auth.ID, reading)
++		w.considerRelease(ctx, auth, reading, now)
 +		samples = append(samples, sample{
 +			AtMs:       now.UnixMilli(),
 +			Key:        authLabel(auth),
@@ -1060,6 +1289,7 @@ index 00000000..de2c0218
 +			delete(w.next, id)
 +			delete(w.retries, id)
 +			delete(w.limited, id)
++			delete(w.room, id)
 +		}
 +	}
 +	if err := appendSamples(w.options.HistoryPath, samples); err != nil {
@@ -1749,6 +1979,239 @@ index 00000000..ecf5f161
 +		}
 +	}
 +}
+diff --git a/sdk/api/handlers/claude/code_handlers.go b/sdk/api/handlers/claude/code_handlers.go
+index e836bb73..bc483e38 100644
+--- a/sdk/api/handlers/claude/code_handlers.go
++++ b/sdk/api/handlers/claude/code_handlers.go
+@@ -676,6 +676,9 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
+ 	if err != nil {
+ 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
+ 	}
++	if writeResumableClaudeLimit(c, status, retryAfter, errorOf(msg), body, time.Now()) {
++		return
++	}
+ 	appendClaudeAPIResponse(c, body)
+ 	if !c.Writer.Written() {
+ 		c.Writer.Header().Set("Content-Type", "application/json")
+diff --git a/sdk/api/handlers/claude/fork_claude_limit.go b/sdk/api/handlers/claude/fork_claude_limit.go
+new file mode 100644
+index 00000000..840d5c48
+--- /dev/null
++++ b/sdk/api/handlers/claude/fork_claude_limit.go
+@@ -0,0 +1,107 @@
++package claude
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
++)
++
++const (
++	// claudeLimitResumeAfter is the shortest wait that gets the resumable reply. A shorter one keeps
++	// the plain 429, so Claude Code retries by itself.
++	claudeLimitResumeAfter = 5 * time.Minute
++	// claudeLimitLabel names the gateway in the reply. T3 Code accepts any bracketed label.
++	claudeLimitLabel = "[cliproxy]"
++)
++
++// claudeLimitWait reports how long a Claude 429 asks the client to wait: the Retry-After value
++// (seconds or an HTTP date), else the error's own retry delay.
++func claudeLimitWait(retryAfter string, err error, now time.Time) (time.Duration, bool) {
++	value := strings.TrimSpace(retryAfter)
++	if seconds, errParse := strconv.ParseInt(value, 10, 64); errParse == nil && seconds > 0 {
++		if seconds > int64(time.Duration(1<<63-1)/time.Second) {
++			return 0, false
++		}
++		return time.Duration(seconds) * time.Second, true
++	}
++	if at, errParse := http.ParseTime(value); errParse == nil && at.After(now) {
++		return at.Sub(now), true
++	}
++	var retry interface{ RetryAfter() *time.Duration }
++	if errors.As(err, &retry) && retry != nil {
++		if wait := retry.RetryAfter(); wait != nil && *wait > 0 {
++			return *wait, true
++		}
++	}
++	return 0, false
++}
++
++func errorOf(msg *interfaces.ErrorMessage) error {
++	if msg == nil {
++		return nil
++	}
++	return msg.Error
++}
++
++// isClaudeCodeClient reports whether the request came from the Claude Code CLI.
++func isClaudeCodeClient(c *gin.Context) bool {
++	if c == nil || c.Request == nil {
++		return false
++	}
++	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Request.UserAgent())), "claude-cli/")
++}
++
++// compactDuration formats a wait the way Claude Code and T3 Code read it: 4h59m, 12m30s, 45s.
++func compactDuration(wait time.Duration) string {
++	total := int64((wait + time.Second/2) / time.Second)
++	if total < 0 {
++		total = 0
++	}
++	hours, minutes, seconds := total/3600, (total%3600)/60, total%60
++	var out strings.Builder
++	if hours > 0 {
++		fmt.Fprintf(&out, "%dh", hours)
++	}
++	if minutes > 0 {
++		fmt.Fprintf(&out, "%dm", minutes)
++	}
++	if seconds > 0 || (hours == 0 && minutes == 0) {
++		fmt.Fprintf(&out, "%ds", seconds)
++	}
++	return out.String()
++}
++
++// writeResumableClaudeLimit answers a long Claude usage limit in the one shape Claude Code stops
++// on and T3 Code schedules a resume from:
++//
++//	503, x-should-retry: false, body `[cliproxy] [429]: {"type":"error",...} (reset after 4h59m)`
++//
++// Claude Code prints it as `API Error: 503 [cliproxy] [429]: ...`, which T3's limit pattern reads.
++// A plain 429 instead makes Claude Code retry for minutes and T3 show a generic failure. It reports
++// whether it answered; it does nothing for other clients, other statuses, or short waits.
++func writeResumableClaudeLimit(c *gin.Context, status int, retryAfter string, err error, body []byte, now time.Time) bool {
++	if status != http.StatusTooManyRequests || !isClaudeCodeClient(c) || c.Writer.Written() {
++		return false
++	}
++	wait, ok := claudeLimitWait(retryAfter, err, now)
++	if !ok || wait < claudeLimitResumeAfter {
++		return false
++	}
++	// T3's pattern reads the JSON on one line.
++	compact := strings.NewReplacer("\r", " ", "\n", " ").Replace(strings.TrimSpace(string(body)))
++	text := fmt.Sprintf("%s [429]: %s (reset after %s)", claudeLimitLabel, compact, compactDuration(wait))
++	header := c.Writer.Header()
++	header.Set("Content-Type", "text/plain; charset=utf-8")
++	header.Set("X-Should-Retry", "false")
++	header.Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
++	appendClaudeAPIResponse(c, []byte(text))
++	c.Status(http.StatusServiceUnavailable)
++	_, _ = c.Writer.Write([]byte(text))
++	return true
++}
+diff --git a/sdk/api/handlers/claude/fork_claude_limit_test.go b/sdk/api/handlers/claude/fork_claude_limit_test.go
+new file mode 100644
+index 00000000..277a4fb9
+--- /dev/null
++++ b/sdk/api/handlers/claude/fork_claude_limit_test.go
+@@ -0,0 +1,100 @@
++package claude
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/MoeForge/moego/regexp"
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++// t3LimitPattern is the gateway-limit pattern in T3 Code 0.1.1. Claude Code prints the reply as
++// "API Error: 503 " followed by the body, and T3 reads the reset time from that text.
++var t3LimitPattern = regexp.MustCompile(`^API Error: 503 \[[^\]\r\n]+\] \[429\]: \{"type":"error","error":\{"type":"rate_limit_error",[^\r\n]*\} \(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)`)
++
++func writeLimit(t *testing.T, userAgent string, wait time.Duration) *httptest.ResponseRecorder {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
++	c.Request.Header.Set("User-Agent", userAgent)
++	handler := NewClaudeCodeAPIHandler(&handlers.BaseAPIHandler{})
++	handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
++		StatusCode: http.StatusTooManyRequests,
++		Error:      coreauth.NewModelCooldownError("claude-opus-5-5", "claude", wait),
++	})
++	return recorder
++}
++
++func TestClaudeCodeLongLimitIsResumable(t *testing.T) {
++	recorder := writeLimit(t, "claude-cli/2.1.314 (external, cli)", 4*time.Hour+59*time.Minute)
++	if recorder.Code != http.StatusServiceUnavailable {
++		t.Fatalf("status = %d, want 503", recorder.Code)
++	}
++	if got := recorder.Header().Get("X-Should-Retry"); got != "false" {
++		t.Fatalf("x-should-retry = %q, want false", got)
++	}
++	if got := recorder.Header().Get("Retry-After"); got != "17940" {
++		t.Fatalf("retry-after = %q, want 17940", got)
++	}
++	printed := "API Error: 503 " + recorder.Body.String()
++	match := t3LimitPattern.FindStringSubmatch(printed)
++	if match == nil {
++		t.Fatalf("T3's pattern does not match %q", printed)
++	}
++	if match[1] != "4" || match[2] != "59" {
++		t.Fatalf("T3 reads %sh%sm, want 4h59m (text %q)", match[1], match[2], printed)
++	}
++}
++
++func TestShortLimitAndOtherClientsKeepThePlain429(t *testing.T) {
++	for _, tt := range []struct {
++		name      string
++		userAgent string
++		wait      time.Duration
++	}{
++		{name: "short wait", userAgent: "claude-cli/2.1.314 (external, cli)", wait: 4 * time.Minute},
++		{name: "other client", userAgent: "curl/8.9", wait: 2 * time.Hour},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			recorder := writeLimit(t, tt.userAgent, tt.wait)
++			if recorder.Code != http.StatusTooManyRequests {
++				t.Fatalf("status = %d, want 429", recorder.Code)
++			}
++			if recorder.Header().Get("X-Should-Retry") != "" {
++				t.Fatal("x-should-retry set on a plain 429")
++			}
++		})
++	}
++}
++
++func TestClaudeLimitWaitReadsDateAndError(t *testing.T) {
++	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
++	if wait, ok := claudeLimitWait(now.Add(time.Hour).Format(http.TimeFormat), nil, now); !ok || wait != time.Hour {
++		t.Fatalf("HTTP-date wait = %v, %v; want 1h", wait, ok)
++	}
++	if _, ok := claudeLimitWait("", errors.New("no delay"), now); ok {
++		t.Fatal("a wait was found where none is given")
++	}
++}
++
++func TestCompactDuration(t *testing.T) {
++	for wait, want := range map[time.Duration]string{
++		0:                               "0s",
++		45 * time.Second:                "45s",
++		12*time.Minute + 30*time.Second: "12m30s",
++		2 * time.Hour:                   "2h",
++		4*time.Hour + 59*time.Minute:    "4h59m",
++	} {
++		if got := compactDuration(wait); got != want {
++			t.Errorf("compactDuration(%v) = %q, want %q", wait, got, want)
++		}
++	}
++}
 diff --git a/sdk/api/handlers/fork_codex_limit.go b/sdk/api/handlers/fork_codex_limit.go
 new file mode 100644
 index 00000000..b39b34c4
@@ -2038,6 +2501,54 @@ index a3284514..29dde961 100644
  	selectionKey := m.selectionModelKeyForAuth(auth, routeModel)
  	return selectionKey != "" && !sameCanonicalModelKey(selectionKey, routeKey) && registryRef.ClientSupportsModel(auth.ID, selectionKey)
  }
+diff --git a/sdk/cliproxy/auth/fork_early_release.go b/sdk/cliproxy/auth/fork_early_release.go
+new file mode 100644
+index 00000000..b6e706d9
+--- /dev/null
++++ b/sdk/cliproxy/auth/fork_early_release.go
+@@ -0,0 +1,42 @@
++package auth
++
++import (
++	"strings"
++	"time"
++)
++
++// AccountQuotaParkedUntil reports when an account that the whole-account quota cooldown skips
++// comes back. ok is false when the account is not parked that way, or when any of its models also
++// carries a quota cooldown of its own (such as Claude's model-scoped 7d_oi limit): a usage reading
++// only shows the account's windows, so it cannot say such a limit has ended, and clearing the
++// account would clear that limit too.
++func (m *Manager) AccountQuotaParkedUntil(authID string, now time.Time) (until time.Time, ok bool) {
++	if m == nil {
++		return time.Time{}, false
++	}
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++	auth := m.auths[strings.TrimSpace(authID)]
++	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
++		return time.Time{}, false
++	}
++	quota := auth.Quota
++	if !quota.Exceeded || quota.Reason != "credential_quota" || !quota.NextRecoverAt.After(now) {
++		return time.Time{}, false
++	}
++	for _, state := range auth.ModelStates {
++		if state == nil {
++			continue
++		}
++		if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {
++			if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Exceeded && isModelStateActiveCooldown(shadow, now) {
++				return time.Time{}, false
++			}
++			continue
++		}
++		if state.Quota.Exceeded && isModelStateActiveCooldown(state, now) {
++			return time.Time{}, false
++		}
++	}
++	return quota.NextRecoverAt, true
++}
 diff --git a/sdk/cliproxy/auth/fork_unknown_claude.go b/sdk/cliproxy/auth/fork_unknown_claude.go
 new file mode 100644
 index 00000000..cbcee31c
