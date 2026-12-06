@@ -1,5 +1,5 @@
 SERVER_REPO=https://github.com/router-for-me/CLIProxyAPI.git
-SERVER_TAG=v8.1.1
-SERVER_VERSION=8.1.1-custom
+SERVER_TAG=v8.1.16
+SERVER_VERSION=8.1.16-custom
 PANEL_REPO=https://github.com/router-for-me/Cli-Proxy-API-Management-Center.git
 PANEL_TAG=v1.27.3
